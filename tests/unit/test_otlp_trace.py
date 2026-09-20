@@ -11,6 +11,7 @@ from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
     ExportTraceServiceRequest,
     ExportTraceServiceResponse,
 )
+from opentelemetry.proto.trace.v1.trace_pb2 import Span
 from pydantic import ValidationError
 
 from financial_reviewer.foundation.config import UnsafeRuntimeConfigurationError
@@ -22,6 +23,7 @@ from financial_reviewer.local.otlp_trace import (
 )
 from financial_reviewer.local.telemetry import (
     SanitizedTraceCause,
+    SanitizedTraceDetails,
     SanitizedTraceSpan,
     TraceCauseKind,
     TraceSpanOutcome,
@@ -183,6 +185,7 @@ def test_otlp_sink_maps_only_the_closed_safe_span_contract(
     envelope = ExportTraceServiceRequest.FromString(request.content)
     assert len(envelope.resource_spans) == 1
     resource = envelope.resource_spans[0]
+    assert resource.scope_spans[0].scope.version == "1.1"
     resource_attributes = _attribute_values(resource.resource)
     assert resource_attributes == {
         "service.name": "multi-agent-financial-document-reviewer",
@@ -197,8 +200,9 @@ def test_otlp_sink_maps_only_the_closed_safe_span_contract(
     assert otlp_span.status.message == ""
     assert _attribute_values(otlp_span) == {
         "review.stage": TraceStage.DETERMINISTIC_EXTRACTION.value,
+        "review.operation.kind": "workflow",
         "review.outcome": TraceSpanOutcome.BLOCKED.value,
-        "review.schema.version": "1.0",
+        "review.schema.version": "1.1",
         "review.cause.count": 1,
         "review.classification": "pay_stub",
         "review.cause.origin_stages": [
@@ -216,6 +220,100 @@ def test_otlp_sink_maps_only_the_closed_safe_span_contract(
     )
     assert SYNTHETIC_NAME not in serialized
     assert SYNTHETIC_EMPLOYER not in serialized
+
+
+def test_otlp_sink_projects_every_safe_model_detail() -> None:
+    started = datetime(2026, 8, 30, 12, 0, tzinfo=timezone.utc)
+    span = SanitizedTraceSpan(
+        trace_id="4" * 32,
+        span_id="5" * 16,
+        parent_span_id="6" * 16,
+        stage=TraceStage.AGENT_2_MODEL_CALL,
+        outcome=TraceSpanOutcome.SUCCEEDED,
+        started_at=started,
+        ended_at=started + timedelta(milliseconds=11),
+        duration_ms=11,
+        details=SanitizedTraceDetails(
+            attempt_number=2,
+            decision_action="call_tool",
+            tool_name="compare_income_sources",
+            retry_number=1,
+            input_token_count=589,
+            output_token_count=17,
+        ),
+    )
+
+    payload = LocalOtlpTraceSink._encode_span(
+        span,
+        settings=LocalOtlpTraceSettings(),
+    )
+    envelope = ExportTraceServiceRequest.FromString(payload)
+    otlp_span = envelope.resource_spans[0].scope_spans[0].spans[0]
+
+    assert otlp_span.kind == Span.SPAN_KIND_INTERNAL
+    assert _attribute_values(otlp_span) == {
+        "review.stage": TraceStage.AGENT_2_MODEL_CALL.value,
+        "review.operation.kind": "model",
+        "review.outcome": TraceSpanOutcome.SUCCEEDED.value,
+        "review.schema.version": "1.1",
+        "review.cause.count": 0,
+        "review.attempt.number": 2,
+        "review.decision.action": "call_tool",
+        "review.tool.name": "compare_income_sources",
+        "review.retry.number": 1,
+        "review.model.token.ingress.count": 589,
+        "review.model.token.egress.count": 17,
+        "review.model.token.total.count": 606,
+    }
+
+
+def test_otlp_sink_projects_every_safe_tool_detail() -> None:
+    started = datetime(2026, 8, 30, 12, 0, tzinfo=timezone.utc)
+    span = SanitizedTraceSpan(
+        trace_id="7" * 32,
+        span_id="8" * 16,
+        parent_span_id="9" * 16,
+        stage=TraceStage.AGENT_2_TOOL_CALL,
+        outcome=TraceSpanOutcome.SUCCEEDED,
+        started_at=started,
+        ended_at=started + timedelta(milliseconds=3),
+        duration_ms=3,
+        details=SanitizedTraceDetails(
+            tool_call_number=4,
+            tool_name="normalize_w2_income",
+        ),
+    )
+
+    payload = LocalOtlpTraceSink._encode_span(
+        span,
+        settings=LocalOtlpTraceSettings(),
+    )
+    envelope = ExportTraceServiceRequest.FromString(payload)
+    otlp_span = envelope.resource_spans[0].scope_spans[0].spans[0]
+
+    assert _attribute_values(otlp_span) == {
+        "review.stage": TraceStage.AGENT_2_TOOL_CALL.value,
+        "review.operation.kind": "tool",
+        "review.outcome": TraceSpanOutcome.SUCCEEDED.value,
+        "review.schema.version": "1.1",
+        "review.cause.count": 0,
+        "review.tool.call.number": 4,
+        "review.tool.name": "normalize_w2_income",
+    }
+
+
+def test_otlp_detail_projection_is_locked_to_the_shared_safe_schema() -> None:
+    """A new safe detail must trigger an explicit review of both adapters."""
+
+    assert set(SanitizedTraceDetails.model_fields) == {
+        "attempt_number",
+        "tool_call_number",
+        "decision_action",
+        "tool_name",
+        "retry_number",
+        "input_token_count",
+        "output_token_count",
+    }
 
 
 def test_otlp_sink_rejects_constructed_span_before_transport(

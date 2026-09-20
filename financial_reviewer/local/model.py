@@ -22,8 +22,10 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Mapping
-from contextlib import AbstractContextManager
-from typing import Any, Protocol, runtime_checkable
+from contextlib import AbstractContextManager, contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
+from typing import Any, Iterator, Protocol, runtime_checkable
 
 import httpx
 
@@ -37,6 +39,85 @@ from financial_reviewer.foundation.config import (
 # Bounded grammar for the non-sensitive type hint inserted into the prompt.
 # Document text is validated separately and never interpolated into errors/logs.
 _DOCUMENT_TYPE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_. -]{0,63}$")
+_MAX_LOCAL_MODEL_TOKEN_COUNT = 1_000_000
+
+
+@dataclass(frozen=True, slots=True)
+class _LocalModelUsage:
+    """Validated Ollama counters safe for operational trace projection."""
+
+    prompt_eval_count: int
+    eval_count: int
+
+    def __post_init__(self) -> None:
+        """Reject booleans, coercions, negative values, and unbounded counters."""
+
+        for count in (self.prompt_eval_count, self.eval_count):
+            if (
+                type(count) is not int
+                or count < 0
+                or count > _MAX_LOCAL_MODEL_TOKEN_COUNT
+            ):
+                raise ValueError("local model usage count is invalid")
+
+
+@runtime_checkable
+class _LocalModelUsageRecorder(Protocol):
+    """Private request-scoped receiver for already-bounded usage counters."""
+
+    def record_local_model_usage(self, usage: _LocalModelUsage) -> None:
+        """Receive one safe counter pair without prompt or response content."""
+
+
+_LOCAL_MODEL_USAGE_RECORDER: ContextVar[_LocalModelUsageRecorder | None] = ContextVar(
+    "financial_reviewer_local_model_usage_recorder",
+    default=None,
+)
+
+
+@contextmanager
+def _capture_local_model_usage(
+    recorder: _LocalModelUsageRecorder,
+) -> Iterator[None]:
+    """Scope optional usage capture to one caller without changing model APIs."""
+
+    if not isinstance(recorder, _LocalModelUsageRecorder):
+        raise TypeError("local model usage recorder is invalid")
+    token = _LOCAL_MODEL_USAGE_RECORDER.set(recorder)
+    try:
+        yield
+    finally:
+        _LOCAL_MODEL_USAGE_RECORDER.reset(token)
+
+
+def _record_optional_local_model_usage(envelope: Mapping[str, Any]) -> None:
+    """Best-effort capture of the two safe terminal Ollama usage fields."""
+
+    prompt_eval_count = envelope.get("prompt_eval_count")
+    eval_count = envelope.get("eval_count")
+    if (
+        type(prompt_eval_count) is not int
+        or type(eval_count) is not int
+        or prompt_eval_count < 0
+        or eval_count < 0
+        or prompt_eval_count > _MAX_LOCAL_MODEL_TOKEN_COUNT
+        or eval_count > _MAX_LOCAL_MODEL_TOKEN_COUNT
+    ):
+        return
+    recorder = _LOCAL_MODEL_USAGE_RECORDER.get()
+    if recorder is None:
+        return
+    try:
+        recorder.record_local_model_usage(
+            _LocalModelUsage(
+                prompt_eval_count=prompt_eval_count,
+                eval_count=eval_count,
+            )
+        )
+    except Exception:
+        # Usage is optional observability. A malformed receiver must never alter
+        # the already-validated local model result or financial-review behavior.
+        return
 
 
 class LocalModelError(RuntimeError):
@@ -437,6 +518,7 @@ class OllamaModel:
             raise LocalModelResponseError(
                 "The local model output exceeded the configured limit."
             )
+        _record_optional_local_model_usage(envelope)
         return output
 
 

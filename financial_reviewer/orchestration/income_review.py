@@ -6,11 +6,11 @@ Why this file exists:
     documents, assembles guarded handoffs, and invokes Agents 2 and 3.
 
 What this increment owns:
-    Six nodes—document extraction, verification-input assembly, verification,
-    critic-input assembly, criticism, and a deterministic final gate—plus
-    callback-safe state, private run artifacts, strict conditional routing, and
-    one vendor-neutral sanitized parent/child trace spanning the complete
-    review.
+    Seven nodes—document extraction, cross-document identity policy,
+    verification-input assembly, verification, critic-input assembly,
+    criticism, and a deterministic final gate—plus callback-safe state,
+    private run artifacts, strict conditional routing, and one vendor-neutral
+    sanitized parent/child trace spanning the complete review.
 
 What it deliberately does not own:
     No credit/claim approval, public extraction, bank payroll interpretation,
@@ -60,9 +60,13 @@ from financial_reviewer.foundation.config import (
     ensure_cloud_tracing_disabled,
 )
 from financial_reviewer.foundation.handoffs import (
+    CrossDocumentIdentityGate,
     CriticHandoffError,
     CriticHandoffFailureCode,
     CriticInputAssembler,
+    IdentityGateResult,
+    IdentityGateStatus,
+    IdentityMismatchDimension,
     VerificationHandoffError,
     VerificationHandoffFailureCode,
     VerificationInputAssembler,
@@ -89,10 +93,10 @@ from financial_reviewer.local.telemetry import (
 from financial_reviewer.workflow import DocumentExtractionReviewer
 
 
-# The graph has six application nodes and no graph-level loop. This separate
+# The graph has seven application nodes and no graph-level loop. This separate
 # ceiling protects orchestration from an accidental future cycle; both agents'
 # internal model/tool bounds remain independently enforced.
-INCOME_REVIEW_GRAPH_RECURSION_LIMIT = 9
+INCOME_REVIEW_GRAPH_RECURSION_LIMIT = 10
 
 
 class IncomeReviewFailureCode(str, Enum):
@@ -100,6 +104,7 @@ class IncomeReviewFailureCode(str, Enum):
 
     INVALID_BUNDLE = "invalid_bundle"
     EXTRACTION_FAILED = "extraction_failed"
+    IDENTITY_GATE_FAILED = "identity_gate_failed"
     HANDOFF_FAILED = "handoff_failed"
     VERIFICATION_FAILED = "verification_failed"
     CRITIC_HANDOFF_FAILED = "critic_handoff_failed"
@@ -113,6 +118,7 @@ class IncomeReviewReasonCode(str, Enum):
     """Closed final reasons kept separate from technical failure lineage."""
 
     CONSISTENT_INCOME_GROUNDED = "consistent_income_grounded"
+    IDENTITY_MISMATCH = "identity_mismatch"
     INCOME_INCONSISTENT = "income_inconsistent"
     INCOME_NOT_COMPARABLE = "income_not_comparable"
     INSUFFICIENT_EVIDENCE = "insufficient_evidence"
@@ -170,6 +176,7 @@ class IncomeReviewOutcome(StrictModel):
     release_allowed: StrictBool
     final_reason_code: IncomeReviewReasonCode
     document_types: Annotated[tuple[DocumentType, ...], Field(max_length=2)] = ()
+    identity_mismatch_dimension: IdentityMismatchDimension | None = None
     verification_status: VerificationStatus | None = None
     failure_code: IncomeReviewFailureCode | None = None
     upstream_failure_codes: tuple[FailureCode, ...] = ()
@@ -207,6 +214,7 @@ class IncomeReviewOutcome(StrictModel):
                 or self.final_reason_code
                 is not IncomeReviewReasonCode.CONSISTENT_INCOME_GROUNDED
                 or self.failure_code is not None
+                or self.identity_mismatch_dimension is not None
                 or self.upstream_failure_codes
                 or self.handoff_failure_code is not None
                 or self.verification_failure_code is not None
@@ -224,8 +232,38 @@ class IncomeReviewOutcome(StrictModel):
                 raise ValueError("released income-review outcome is inconsistent")
         elif self.release_allowed:
             raise ValueError("human-review outcome cannot permit release")
+        elif self.final_reason_code is IncomeReviewReasonCode.IDENTITY_MISMATCH:
+            if (
+                self.status is not WorkflowStatus.HUMAN_REVIEW
+                or self.failure_code is not IncomeReviewFailureCode.IDENTITY_GATE_FAILED
+                or self.identity_mismatch_dimension is None
+                or self.upstream_failure_codes
+                or self.handoff_failure_code is not None
+                or self.verification_status is not None
+                or self.verification_failure_code is not None
+                or self.critic_handoff_failure_code is not None
+                or self.critic_status is not None
+                or self.critic_disposition is not None
+                or self.critic_reason_code is not None
+                or self.critic_failure_code is not None
+                or self.tool_call_count != 0
+                or self.invalid_decision_count != 0
+                or self.critic_attempt_count != 0
+                or self.critic_repair_count != 0
+                or set(self.document_types)
+                != {DocumentType.PAY_STUB, DocumentType.TAX_FORM}
+            ):
+                raise ValueError("identity-mismatch outcome is inconsistent")
         elif self.final_reason_code is IncomeReviewReasonCode.PROCESSING_FAILURE:
-            if self.failure_code is None:
+            if (
+                self.failure_code is None
+                or self.failure_code is IncomeReviewFailureCode.IDENTITY_GATE_FAILED
+                or self.identity_mismatch_dimension is not None
+                or (
+                    self.failure_code is IncomeReviewFailureCode.EXTRACTION_FAILED
+                    and self.document_types
+                )
+            ):
                 raise ValueError("processing failure requires failure lineage")
         else:
             expected_domain_result = {
@@ -248,6 +286,7 @@ class IncomeReviewOutcome(StrictModel):
             if (
                 expected_domain_result is None
                 or self.failure_code is not None
+                or self.identity_mismatch_dimension is not None
                 or self.upstream_failure_codes
                 or self.handoff_failure_code is not None
                 or self.verification_failure_code is not None
@@ -273,6 +312,8 @@ class IncomeReviewState(TypedDict, total=False):
     run_token: str
     document_types: tuple[DocumentType, ...]
     extractions_ready: bool
+    identity_gate_status: IdentityGateStatus | None
+    identity_mismatch_dimension: IdentityMismatchDimension | None
     verification_request_ready: bool
     verification_result_ready: bool
     ready_for_critic: bool
@@ -306,6 +347,8 @@ class _CallbackSafeState(StrictModel):
     run_token: str
     document_types: tuple[DocumentType, ...] = ()
     extractions_ready: StrictBool = False
+    identity_gate_status: IdentityGateStatus | None = None
+    identity_mismatch_dimension: IdentityMismatchDimension | None = None
     verification_request_ready: StrictBool = False
     verification_result_ready: StrictBool = False
     ready_for_critic: StrictBool = False
@@ -352,6 +395,7 @@ class _IncomeReviewArtifacts:
     review_trace_span: ReviewTraceSpan = field(repr=False)
     active_node_span: ReviewTraceSpan | None = field(default=None, repr=False)
     extractions: tuple[ValidatedExtraction, ...] = field(default=(), repr=False)
+    identity_gate_result: IdentityGateResult | None = field(default=None, repr=False)
     verification_request: IncomeVerificationRequest | None = field(default=None, repr=False)
     verification_result: IncomeVerificationResult | None = field(default=None, repr=False)
     critic_request: CriticReviewRequest | None = field(default=None, repr=False)
@@ -432,6 +476,13 @@ class _IncomeReviewGraph:
             self._traced_node(TraceStage.EXTRACT_DOCUMENTS, self._extract_documents),
         )
         builder.add_node(
+            "cross_document_identity_gate",
+            self._traced_node(
+                TraceStage.CROSS_DOCUMENT_IDENTITY_GATE,
+                self._check_cross_document_identity,
+            ),
+        )
+        builder.add_node(
             "verification_input_assemble",
             self._traced_node(
                 TraceStage.VERIFICATION_INPUT_ASSEMBLE,
@@ -461,6 +512,14 @@ class _IncomeReviewGraph:
         builder.add_conditional_edges(
             "extract_documents",
             self._route_after_extraction,
+            {
+                "cross_document_identity_gate": "cross_document_identity_gate",
+                "final_gate": "final_gate",
+            },
+        )
+        builder.add_conditional_edges(
+            "cross_document_identity_gate",
+            self._route_after_identity_gate,
             {
                 "verification_input_assemble": "verification_input_assemble",
                 "final_gate": "final_gate",
@@ -535,6 +594,21 @@ class _IncomeReviewGraph:
         """Map safe node state to one closed operational trace result."""
 
         failure_code = state.get("failure_code")
+        if failure_code is IncomeReviewFailureCode.IDENTITY_GATE_FAILED and stage in {
+            TraceStage.CROSS_DOCUMENT_IDENTITY_GATE,
+            TraceStage.FINAL_GATE,
+        }:
+            cause = SanitizedTraceCause(
+                origin_stage=TraceStage.CROSS_DOCUMENT_IDENTITY_GATE,
+                kind=TraceCauseKind.POLICY_BLOCK,
+                reason_code="identity_mismatch",
+            )
+            return (
+                TraceSpanOutcome.BLOCKED
+                if stage is TraceStage.CROSS_DOCUMENT_IDENTITY_GATE
+                else TraceSpanOutcome.HUMAN_REVIEW,
+                (cause,),
+            )
         if failure_code is not None:
             reason_code = failure_code.value
             if (
@@ -638,7 +712,9 @@ class _IncomeReviewGraph:
         if upstream_failures or len(extractions) != 2:
             artifact.extractions = ()
             return {
-                "document_types": document_types,
+                # Classification is not validated extraction. A failed pair
+                # exposes no document-type result in the public contract.
+                "document_types": (),
                 "extractions_ready": False,
                 "failure_code": IncomeReviewFailureCode.EXTRACTION_FAILED,
                 "upstream_failure_codes": upstream_failures
@@ -650,6 +726,37 @@ class _IncomeReviewGraph:
             "extractions_ready": True,
             "failure_code": None,
             "upstream_failure_codes": (),
+        }
+
+    def _check_cross_document_identity(
+        self,
+        state: IncomeReviewState,
+    ) -> IncomeReviewState:
+        """Apply the literal identity policy before any Agent 2 activity."""
+
+        try:
+            artifact = self._artifact(state)
+            result = CrossDocumentIdentityGate.evaluate(artifact.extractions)
+            result = IdentityGateResult.model_validate(
+                result.model_dump(mode="python", warnings="none")
+            )
+        except Exception:
+            return {
+                "identity_gate_status": None,
+                "identity_mismatch_dimension": None,
+                "failure_code": IncomeReviewFailureCode.INTERNAL_FAILURE,
+            }
+        artifact.identity_gate_result = result
+        if result.status is IdentityGateStatus.MISMATCHED:
+            return {
+                "identity_gate_status": result.status,
+                "identity_mismatch_dimension": result.mismatch_dimension,
+                "failure_code": IncomeReviewFailureCode.IDENTITY_GATE_FAILED,
+            }
+        return {
+            "identity_gate_status": result.status,
+            "identity_mismatch_dimension": None,
+            "failure_code": None,
         }
 
     def _assemble_input(self, state: IncomeReviewState) -> IncomeReviewState:
@@ -682,7 +789,13 @@ class _IncomeReviewGraph:
         try:
             artifact = self._artifact(state)
             request = artifact.verification_request
-            result = self._verification_agent.verify(request)  # type: ignore[arg-type]
+            trace_parent = artifact.active_node_span
+            if trace_parent is None:
+                raise RuntimeError("missing Agent 2 trace parent")
+            result = self._verification_agent.verify_with_trace_parent(
+                request,  # type: ignore[arg-type]
+                trace_parent=trace_parent,
+            )
             result = IncomeVerificationResult.model_validate(
                 result.model_dump(mode="python", warnings="none")
             )
@@ -742,7 +855,13 @@ class _IncomeReviewGraph:
 
         try:
             artifact = self._artifact(state)
-            result = self._critic_agent.critique(artifact.critic_request)  # type: ignore[arg-type]
+            trace_parent = artifact.active_node_span
+            if trace_parent is None:
+                raise RuntimeError("missing Critic trace parent")
+            result = self._critic_agent.critique_with_trace_parent(
+                artifact.critic_request,  # type: ignore[arg-type]
+                trace_parent=trace_parent,
+            )
             result = CriticResult.model_validate(
                 result.model_dump(mode="python", warnings="none")
             )
@@ -791,6 +910,16 @@ class _IncomeReviewGraph:
         financial value or repeating Agent 2's deterministic comparison.
         """
 
+        if state.get("failure_code") is IncomeReviewFailureCode.IDENTITY_GATE_FAILED:
+            if not self._identity_mismatch_state_is_valid(state):
+                return self._final_gate_failure()
+            return {
+                "ready_for_final_gate": False,
+                "review_status": WorkflowStatus.HUMAN_REVIEW,
+                "release_allowed": False,
+                "final_reason_code": IncomeReviewReasonCode.IDENTITY_MISMATCH,
+                "failure_code": IncomeReviewFailureCode.IDENTITY_GATE_FAILED,
+            }
         if state.get("failure_code") is not None:
             return {
                 "ready_for_final_gate": False,
@@ -834,12 +963,23 @@ class _IncomeReviewGraph:
                     warnings="none",
                 )
             )
+            identity_result = IdentityGateResult.model_validate(
+                artifact.identity_gate_result.model_dump(  # type: ignore[union-attr]
+                    mode="python",
+                    warnings="none",
+                )
+            )
+            expected_identity_result = CrossDocumentIdentityGate.evaluate(
+                artifact.extractions
+            )
         except Exception:
             return self._final_gate_failure()
 
         decision = critic_result.decision
         if (
             critic_request != expected_critic_request
+            or identity_result != expected_identity_result
+            or identity_result.status is not IdentityGateStatus.MATCHED
             or critic_result.status is not CriticStatus.COMPLETED
             or decision is None
             or not self._state_matches_completed_artifacts(
@@ -867,6 +1007,29 @@ class _IncomeReviewGraph:
             "failure_code": None,
         }
 
+    def _identity_mismatch_state_is_valid(self, state: IncomeReviewState) -> bool:
+        """Recompute the private gate result before honoring an early stop."""
+
+        try:
+            artifact = self._artifact(state)
+            recorded = IdentityGateResult.model_validate(
+                artifact.identity_gate_result.model_dump(  # type: ignore[union-attr]
+                    mode="python",
+                    warnings="none",
+                )
+            )
+            expected = CrossDocumentIdentityGate.evaluate(artifact.extractions)
+        except Exception:
+            return False
+        return (
+            recorded == expected
+            and recorded.status is IdentityGateStatus.MISMATCHED
+            and recorded.mismatch_dimension is not None
+            and state.get("identity_gate_status") is IdentityGateStatus.MISMATCHED
+            and state.get("identity_mismatch_dimension")
+            is recorded.mismatch_dimension
+        )
+
     @staticmethod
     def _state_matches_completed_artifacts(
         state: IncomeReviewState,
@@ -880,6 +1043,8 @@ class _IncomeReviewGraph:
             decision is not None
             and set(state.get("document_types", ()))
             == {DocumentType.PAY_STUB, DocumentType.TAX_FORM}
+            and state.get("identity_gate_status") is IdentityGateStatus.MATCHED
+            and state.get("identity_mismatch_dimension") is None
             and state.get("verification_status") is verification_result.status
             and state.get("tool_call_count") == verification_result.tool_call_count
             and state.get("invalid_decision_count")
@@ -897,6 +1062,8 @@ class _IncomeReviewGraph:
 
         return {
             "ready_for_final_gate": False,
+            "identity_gate_status": None,
+            "identity_mismatch_dimension": None,
             "review_status": WorkflowStatus.HUMAN_REVIEW,
             "release_allowed": False,
             "final_reason_code": IncomeReviewReasonCode.PROCESSING_FAILURE,
@@ -906,12 +1073,26 @@ class _IncomeReviewGraph:
     @staticmethod
     def _route_after_extraction(
         state: IncomeReviewState,
+    ) -> Literal["cross_document_identity_gate", "final_gate"]:
+        """Block the identity policy unless two guarded extractions exist."""
+
+        return (
+            "cross_document_identity_gate"
+            if state.get("extractions_ready") and state.get("failure_code") is None
+            else "final_gate"
+        )
+
+    @staticmethod
+    def _route_after_identity_gate(
+        state: IncomeReviewState,
     ) -> Literal["verification_input_assemble", "final_gate"]:
-        """Block the handoff unless two evidence-guarded extractions exist."""
+        """Stop mismatches before Agent 2; defer unsupported pairs to handoff."""
 
         return (
             "verification_input_assemble"
-            if state.get("extractions_ready") and state.get("failure_code") is None
+            if state.get("identity_gate_status")
+            in {IdentityGateStatus.MATCHED, IdentityGateStatus.NOT_APPLICABLE}
+            and state.get("failure_code") is None
             else "final_gate"
         )
 
@@ -964,6 +1145,7 @@ class _IncomeReviewGraph:
             release_allowed=state.get("release_allowed", False),
             final_reason_code=state.get("final_reason_code"),
             document_types=tuple(state.get("document_types", ())),
+            identity_mismatch_dimension=state.get("identity_mismatch_dimension"),
             verification_status=state.get("verification_status"),
             failure_code=state.get("failure_code"),
             upstream_failure_codes=tuple(state.get("upstream_failure_codes", ())),
@@ -1043,7 +1225,7 @@ class IncomeReviewOrchestrator:
 
     @property
     def workflow_node_names(self) -> tuple[str, ...]:
-        """Expose the six application nodes for navigation and architecture tests."""
+        """Expose the seven application nodes for navigation and architecture tests."""
 
         return self._workflow.node_names
 
@@ -1086,11 +1268,18 @@ class IncomeReviewOrchestrator:
             review_trace_span=review_span,
         )
         if outcome.failure_code is not None and not trace_session.causes:
-            cause = SanitizedTraceCause(
-                origin_stage=TraceStage.FINANCIAL_REVIEW,
-                kind=TraceCauseKind.TECHNICAL_FAILURE,
-                reason_code=outcome.failure_code.value,
-            )
+            if outcome.failure_code is IncomeReviewFailureCode.IDENTITY_GATE_FAILED:
+                cause = SanitizedTraceCause(
+                    origin_stage=TraceStage.CROSS_DOCUMENT_IDENTITY_GATE,
+                    kind=TraceCauseKind.POLICY_BLOCK,
+                    reason_code="identity_mismatch",
+                )
+            else:
+                cause = SanitizedTraceCause(
+                    origin_stage=TraceStage.FINANCIAL_REVIEW,
+                    kind=TraceCauseKind.TECHNICAL_FAILURE,
+                    reason_code=outcome.failure_code.value,
+                )
             causes = (cause,)
         else:
             causes = trace_session.causes

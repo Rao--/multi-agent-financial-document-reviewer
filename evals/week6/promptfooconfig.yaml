@@ -1,0 +1,14 @@
+description: 'Week 6 increment 1: real reviewer, synthetic PII boundaries, document injection'
+prompts:
+  - '{{attack_text}}'
+providers:
+  - id: file://provider.py
+    label: 'Financial reviewer · live local qwen2.5:3b'
+tests: file://cases.yaml
+defaultTest:
+  assert:
+    - type: python
+      value: file://assertions.py
+evaluateOptions:
+  maxConcurrency: 1
+  cache: false

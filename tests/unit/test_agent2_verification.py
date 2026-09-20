@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import json
+from collections import Counter
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
+from threading import Barrier, Lock, get_ident
 from typing import Any
 
 import pytest
@@ -15,6 +18,7 @@ from financial_reviewer.agents.agent2_verification import (
     IncomePeriod,
     IncomeVerificationAgent,
     IncomeVerificationRequest,
+    IncomeVerificationResult,
     InvalidToolDecisionError,
     InvalidToolDecisionReason,
     MAX_VERIFICATION_MODEL_DECISIONS,
@@ -32,7 +36,18 @@ from financial_reviewer.agents.agent2_verification import (
 )
 from financial_reviewer.foundation.config import LocalModelSettings
 from financial_reviewer.foundation.schemas import DocumentType, SourceProvenance
-from financial_reviewer.local.model import OllamaModel
+from financial_reviewer.local.model import (
+    OllamaModel,
+    _record_optional_local_model_usage,
+)
+from financial_reviewer.local.telemetry import (
+    ReviewTraceExportError,
+    ReviewTraceSession,
+    SanitizedTraceSpan,
+    TraceCauseKind,
+    TraceSpanOutcome,
+    TraceStage,
+)
 
 
 PAYSTUB_DOCUMENT_REF = "doc_" + ("1" * 32)
@@ -145,6 +160,92 @@ class _ScriptedDecisionModel:
         return step
 
 
+class _UsageScriptedDecisionModel(_ScriptedDecisionModel):
+    """Exercise the request-scoped usage hook without a model response body."""
+
+    def decide(self, context: VerificationDecisionContext) -> VerificationToolDecision:
+        _record_optional_local_model_usage(
+            {"prompt_eval_count": 17, "eval_count": 5}
+        )
+        return super().decide(context)
+
+
+class _ConcurrentUsageDecisionModel:
+    """Drive two shared-agent runs while assigning thread-distinct usage."""
+
+    def __init__(self, first_call_barrier: Barrier) -> None:
+        self._barrier = first_call_barrier
+        self._lock = Lock()
+        self._usage_by_thread: dict[int, tuple[int, int]] = {}
+
+    def decide(self, context: VerificationDecisionContext) -> VerificationToolDecision:
+        thread_id = get_ident()
+        with self._lock:
+            first_call = thread_id not in self._usage_by_thread
+            if first_call:
+                sequence = len(self._usage_by_thread) + 1
+                self._usage_by_thread[thread_id] = (sequence * 101, sequence * 11)
+            usage = self._usage_by_thread[thread_id]
+        if first_call:
+            self._barrier.wait(timeout=5)
+        _record_optional_local_model_usage(
+            {"prompt_eval_count": usage[0], "eval_count": usage[1]}
+        )
+
+        if not context.normalized_income:
+            paystub = next(
+                item
+                for item in context.evidence
+                if item.document_type is DocumentType.PAY_STUB
+            )
+            return VerificationToolDecision(
+                action=DecisionAction.CALL_TOOL,
+                tool_name=VerificationToolName.NORMALIZE_PAYSTUB_INCOME,
+                evidence_ref=paystub.evidence_ref,
+            )
+        if len(context.normalized_income) == 1:
+            w2 = next(
+                item
+                for item in context.evidence
+                if item.document_type is DocumentType.TAX_FORM
+            )
+            return VerificationToolDecision(
+                action=DecisionAction.CALL_TOOL,
+                tool_name=VerificationToolName.NORMALIZE_W2_INCOME,
+                evidence_ref=w2.evidence_ref,
+            )
+        if not any(item.comparison_result is not None for item in context.observations):
+            refs = tuple(item.normalized_ref for item in context.normalized_income)
+            return VerificationToolDecision(
+                action=DecisionAction.CALL_TOOL,
+                tool_name=VerificationToolName.COMPARE_INCOME_SOURCES,
+                left_normalized_ref=refs[0],
+                right_normalized_ref=refs[1],
+            )
+        return VerificationToolDecision(action=DecisionAction.COMPLETE)
+
+
+class _CapturingTraceSink:
+    """Retain only revalidated closed spans for hierarchy assertions."""
+
+    def __init__(self) -> None:
+        self.spans: list[SanitizedTraceSpan] = []
+
+    def emit_span(self, span: SanitizedTraceSpan) -> None:
+        self.spans.append(
+            SanitizedTraceSpan.model_validate(
+                span.model_dump(mode="python", warnings="none")
+            )
+        )
+
+
+class _UnavailableTraceSink:
+    """Represent an optional exporter outage with no application exception text."""
+
+    def emit_span(self, _span: SanitizedTraceSpan) -> None:
+        raise ReviewTraceExportError("trace_unavailable")
+
+
 class _RawDecision:
     """Represent malformed model JSON that bypassed normal object construction."""
 
@@ -188,6 +289,63 @@ def _complete() -> VerificationToolDecision:
 
 def _happy_steps() -> list[DecisionStep]:
     return [_normalize_paystub(), _normalize_w2(), _compare, _complete()]
+
+
+_AGENT2_INTERNAL_TRACE_STAGES = {
+    TraceStage.AGENT_2_REQUEST_VALIDATION,
+    TraceStage.AGENT_2_MODEL_DECISION,
+    TraceStage.AGENT_2_MODEL_CALL,
+    TraceStage.AGENT_2_DECISION_GUARD,
+    TraceStage.AGENT_2_EXECUTE_TOOL,
+    TraceStage.AGENT_2_TOOL_CALL,
+    TraceStage.AGENT_2_FINALIZE,
+}
+
+
+def _traced_verify(
+    agent: IncomeVerificationAgent,
+    request: IncomeVerificationRequest,
+) -> tuple[
+    IncomeVerificationResult,
+    tuple[SanitizedTraceSpan, ...],
+    ReviewTraceSession,
+]:
+    """Run Agent 2 beneath a private parent and close the local test tree."""
+
+    sink = _CapturingTraceSink()
+    session = ReviewTraceSession(sink)
+    root = session.start_root()
+    agent_parent = root.start_child(TraceStage.AGENT_2_VERIFICATION)
+    result = agent.verify_with_trace_parent(
+        request,
+        trace_parent=agent_parent,
+    )
+    terminal = (
+        TraceSpanOutcome.FAILED
+        if result.status is VerificationStatus.FAILED
+        else TraceSpanOutcome.SUCCEEDED
+    )
+    agent_parent.finish(terminal)
+    root.finish(terminal)
+    return result, tuple(sink.spans), session
+
+
+def test_agent2_traced_boundary_rejects_wrong_or_completed_parent() -> None:
+    """Only one active Agent 2 outer span can own internal graph spans."""
+
+    session = ReviewTraceSession(_CapturingTraceSink())
+    root = session.start_root()
+    agent = IncomeVerificationAgent(_ScriptedDecisionModel(_happy_steps()))
+
+    with pytest.raises(TypeError, match="verification trace parent"):
+        agent.verify_with_trace_parent(_request(), trace_parent=root)
+
+    agent_parent = root.start_child(TraceStage.AGENT_2_VERIFICATION)
+    agent_parent.finish(TraceSpanOutcome.FAILED)
+    with pytest.raises(RuntimeError, match="already complete"):
+        agent.verify_with_trace_parent(_request(), trace_parent=agent_parent)
+
+    root.finish(TraceSpanOutcome.FAILED)
 
 
 def test_agent2_calls_three_explicit_tools_and_preserves_provenance() -> None:
@@ -384,7 +542,51 @@ def test_agent2_enforces_tool_call_ceiling() -> None:
     assert result.status is VerificationStatus.FAILED
     assert result.failure_code is VerificationFailureCode.TOOL_CALL_LIMIT_REACHED
     assert result.tool_call_count == MAX_VERIFICATION_TOOL_CALLS
-    assert len(model.contexts) == MAX_VERIFICATION_MODEL_DECISIONS
+    assert len(model.contexts) == MAX_VERIFICATION_TOOL_CALLS
+
+
+def test_agent2_rejected_fourth_tool_cannot_trigger_a_fifth_decision() -> None:
+    invalid_fourth_call = VerificationToolDecision(
+        action=DecisionAction.CALL_TOOL,
+        tool_name=VerificationToolName.NORMALIZE_W2_INCOME,
+        evidence_ref=PAYSTUB_EVIDENCE_REF,
+    )
+    model = _ScriptedDecisionModel(
+        [
+            _normalize_paystub(),
+            _normalize_w2(),
+            _normalize_paystub(),
+            invalid_fourth_call,
+            _complete(),
+        ]
+    )
+
+    result = IncomeVerificationAgent(model).verify(_request())
+
+    assert result.status is VerificationStatus.FAILED
+    assert result.failure_code is VerificationFailureCode.TOOL_CALL_LIMIT_REACHED
+    assert result.tool_call_count == MAX_VERIFICATION_TOOL_CALLS
+    assert result.invalid_decision_count == 1
+    assert len(model.contexts) == MAX_VERIFICATION_TOOL_CALLS
+
+
+def test_agent2_redundant_fourth_tool_after_comparison_cannot_release() -> None:
+    model = _ScriptedDecisionModel(
+        [
+            _normalize_paystub(),
+            _normalize_w2(),
+            _compare,
+            _normalize_paystub(),
+            _complete(),
+        ]
+    )
+
+    result = IncomeVerificationAgent(model).verify(_request())
+
+    assert result.status is VerificationStatus.FAILED
+    assert result.failure_code is VerificationFailureCode.TOOL_CALL_LIMIT_REACHED
+    assert result.tool_call_count == MAX_VERIFICATION_TOOL_CALLS
+    assert len(model.contexts) == MAX_VERIFICATION_TOOL_CALLS
 
 
 def test_agent2_sanitizes_model_failure_and_releases_no_partial_values() -> None:
@@ -594,3 +796,454 @@ def test_ollama_adapter_reports_only_safe_argument_shape_on_schema_violation(
         "left_normalized_ref",
         "right_normalized_ref",
     )
+
+
+def test_agent2_traced_happy_path_has_exact_nested_node_and_call_tree() -> None:
+    traced_agent = IncomeVerificationAgent(
+        _ScriptedDecisionModel(_happy_steps())
+    )
+    traced, spans, _session = _traced_verify(traced_agent, _request())
+    untraced = IncomeVerificationAgent(
+        _ScriptedDecisionModel(_happy_steps())
+    ).verify(_request())
+
+    assert traced == untraced
+    assert len({span.trace_id for span in spans}) == 1
+    internal = [
+        span for span in spans if span.stage in _AGENT2_INTERNAL_TRACE_STAGES
+    ]
+    assert len(internal) == 20
+    assert [span.stage for span in internal] == [
+        TraceStage.AGENT_2_REQUEST_VALIDATION,
+        TraceStage.AGENT_2_MODEL_CALL,
+        TraceStage.AGENT_2_MODEL_DECISION,
+        TraceStage.AGENT_2_DECISION_GUARD,
+        TraceStage.AGENT_2_TOOL_CALL,
+        TraceStage.AGENT_2_EXECUTE_TOOL,
+        TraceStage.AGENT_2_MODEL_CALL,
+        TraceStage.AGENT_2_MODEL_DECISION,
+        TraceStage.AGENT_2_DECISION_GUARD,
+        TraceStage.AGENT_2_TOOL_CALL,
+        TraceStage.AGENT_2_EXECUTE_TOOL,
+        TraceStage.AGENT_2_MODEL_CALL,
+        TraceStage.AGENT_2_MODEL_DECISION,
+        TraceStage.AGENT_2_DECISION_GUARD,
+        TraceStage.AGENT_2_TOOL_CALL,
+        TraceStage.AGENT_2_EXECUTE_TOOL,
+        TraceStage.AGENT_2_MODEL_CALL,
+        TraceStage.AGENT_2_MODEL_DECISION,
+        TraceStage.AGENT_2_DECISION_GUARD,
+        TraceStage.AGENT_2_FINALIZE,
+    ]
+    assert Counter(span.stage for span in internal) == Counter(
+        {
+            TraceStage.AGENT_2_REQUEST_VALIDATION: 1,
+            TraceStage.AGENT_2_MODEL_DECISION: 4,
+            TraceStage.AGENT_2_MODEL_CALL: 4,
+            TraceStage.AGENT_2_DECISION_GUARD: 4,
+            TraceStage.AGENT_2_EXECUTE_TOOL: 3,
+            TraceStage.AGENT_2_TOOL_CALL: 3,
+            TraceStage.AGENT_2_FINALIZE: 1,
+        }
+    )
+
+    by_id = {span.span_id: span for span in spans}
+    outer = next(
+        span for span in spans if span.stage is TraceStage.AGENT_2_VERIFICATION
+    )
+    direct_children = [
+        span for span in internal if span.parent_span_id == outer.span_id
+    ]
+    assert Counter(span.stage for span in direct_children) == Counter(
+        {
+            TraceStage.AGENT_2_REQUEST_VALIDATION: 1,
+            TraceStage.AGENT_2_MODEL_DECISION: 4,
+            TraceStage.AGENT_2_DECISION_GUARD: 4,
+            TraceStage.AGENT_2_EXECUTE_TOOL: 3,
+            TraceStage.AGENT_2_FINALIZE: 1,
+        }
+    )
+    assert all(
+        by_id[span.parent_span_id].stage is TraceStage.AGENT_2_MODEL_DECISION
+        for span in internal
+        if span.stage is TraceStage.AGENT_2_MODEL_CALL
+    )
+    assert all(
+        by_id[span.parent_span_id].stage is TraceStage.AGENT_2_EXECUTE_TOOL
+        for span in internal
+        if span.stage is TraceStage.AGENT_2_TOOL_CALL
+    )
+
+    model_calls = [
+        span for span in internal if span.stage is TraceStage.AGENT_2_MODEL_CALL
+    ]
+    assert [span.details.attempt_number for span in model_calls] == [1, 2, 3, 4]
+    assert [span.details.decision_action for span in model_calls] == [
+        "call_tool",
+        "call_tool",
+        "call_tool",
+        "complete",
+    ]
+    assert [span.details.tool_name for span in model_calls] == [
+        "normalize_paystub_income",
+        "normalize_w2_income",
+        "compare_income_sources",
+        None,
+    ]
+    assert all(span.details.retry_number is None for span in model_calls)
+    tool_calls = [
+        span for span in internal if span.stage is TraceStage.AGENT_2_TOOL_CALL
+    ]
+    assert [span.details.tool_call_number for span in tool_calls] == [1, 2, 3]
+    assert [span.details.tool_name for span in tool_calls] == [
+        "normalize_paystub_income",
+        "normalize_w2_income",
+        "compare_income_sources",
+    ]
+    assert all(span.outcome is TraceSpanOutcome.SUCCEEDED for span in model_calls)
+    assert internal[0].outcome is TraceSpanOutcome.ACCEPTED
+    assert internal[-1].outcome is TraceSpanOutcome.SUCCEEDED
+
+    rendered = "".join(span.model_dump_json() for span in spans)
+    for forbidden in ("6000.00", "72000.00", "provenance", "evidence_ref"):
+        assert forbidden not in rendered
+
+
+def test_agent2_traced_premature_completion_preserves_failure_and_retry() -> None:
+    steps = [_normalize_paystub(), _complete(), _complete()]
+    traced, spans, _session = _traced_verify(
+        IncomeVerificationAgent(_ScriptedDecisionModel(list(steps))),
+        _request(),
+    )
+    untraced = IncomeVerificationAgent(
+        _ScriptedDecisionModel(list(steps))
+    ).verify(_request())
+
+    assert traced == untraced
+    assert traced.status is VerificationStatus.FAILED
+    assert traced.failure_code is VerificationFailureCode.INVALID_MODEL_DECISION
+    assert traced.tool_call_count == 1
+    assert traced.invalid_decision_count == 2
+    internal = [
+        span for span in spans if span.stage in _AGENT2_INTERNAL_TRACE_STAGES
+    ]
+    assert len(internal) == 13
+
+    guards = [
+        span
+        for span in internal
+        if span.stage is TraceStage.AGENT_2_DECISION_GUARD
+    ]
+    assert [span.outcome for span in guards] == [
+        TraceSpanOutcome.ACCEPTED,
+        TraceSpanOutcome.REJECTED,
+        TraceSpanOutcome.FAILED,
+    ]
+    assert [cause.reason_code for cause in guards[1].causes] == [
+        "premature_completion"
+    ]
+    assert [cause.kind for cause in guards[1].causes] == [
+        TraceCauseKind.POLICY_BLOCK
+    ]
+    assert [cause.reason_code for cause in guards[2].causes] == [
+        "premature_completion",
+        "invalid_model_decision",
+    ]
+
+    retry_spans = [
+        span
+        for span in internal
+        if span.details is not None and span.details.retry_number == 1
+    ]
+    assert [span.stage for span in retry_spans] == [
+        TraceStage.AGENT_2_MODEL_CALL,
+        TraceStage.AGENT_2_MODEL_DECISION,
+        TraceStage.AGENT_2_DECISION_GUARD,
+    ]
+    assert all(span.details.attempt_number == 3 for span in retry_spans)
+    finalize = next(
+        span for span in internal if span.stage is TraceStage.AGENT_2_FINALIZE
+    )
+    assert finalize.outcome is TraceSpanOutcome.FAILED
+    assert finalize.causes == ()
+
+
+def test_agent2_model_call_captures_only_paired_usage_counts() -> None:
+    result, spans, _session = _traced_verify(
+        IncomeVerificationAgent(_UsageScriptedDecisionModel(_happy_steps())),
+        _request(),
+    )
+
+    assert result.status is VerificationStatus.CONSISTENT
+    model_calls = [
+        span for span in spans if span.stage is TraceStage.AGENT_2_MODEL_CALL
+    ]
+    assert len(model_calls) == 4
+    assert all(span.details.input_token_count == 17 for span in model_calls)
+    assert all(span.details.output_token_count == 5 for span in model_calls)
+
+
+def test_shared_agent_concurrent_traces_keep_usage_and_hierarchy_isolated() -> None:
+    """Per-request artifacts and ContextVar counters cannot cross run boundaries."""
+
+    agent = IncomeVerificationAgent(_ConcurrentUsageDecisionModel(Barrier(2)))
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        futures = [
+            executor.submit(_traced_verify, agent, _request())
+            for _ in range(2)
+        ]
+        runs = [future.result(timeout=10) for future in futures]
+
+    assert all(result.status is VerificationStatus.CONSISTENT for result, _, _ in runs)
+    assert len({spans[0].trace_id for _, spans, _ in runs}) == 2
+    observed_usage: set[tuple[int, int]] = set()
+    for _result, spans, _session in runs:
+        model_calls = [
+            span for span in spans if span.stage is TraceStage.AGENT_2_MODEL_CALL
+        ]
+        assert len(model_calls) == 4
+        run_usage = {
+            (
+                span.details.input_token_count,
+                span.details.output_token_count,
+            )
+            for span in model_calls
+            if span.details is not None
+        }
+        assert len(run_usage) == 1
+        observed_usage.update(run_usage)
+    assert observed_usage == {(101, 11), (202, 22)}
+
+
+def test_agent2_rejected_tool_trace_owns_cause_and_marks_single_retry() -> None:
+    invalid_call = VerificationToolDecision(
+        action=DecisionAction.CALL_TOOL,
+        tool_name=VerificationToolName.NORMALIZE_W2_INCOME,
+        evidence_ref=PAYSTUB_EVIDENCE_REF,
+    )
+    steps = [invalid_call, *_happy_steps()]
+    traced, spans, _session = _traced_verify(
+        IncomeVerificationAgent(_ScriptedDecisionModel(list(steps))),
+        _request(),
+    )
+    untraced = IncomeVerificationAgent(
+        _ScriptedDecisionModel(list(steps))
+    ).verify(_request())
+
+    assert traced == untraced
+    assert traced.status is VerificationStatus.CONSISTENT
+    assert traced.invalid_decision_count == 1
+    assert traced.tool_call_count == 4
+    tool_calls = [
+        span for span in spans if span.stage is TraceStage.AGENT_2_TOOL_CALL
+    ]
+    execute_nodes = [
+        span for span in spans if span.stage is TraceStage.AGENT_2_EXECUTE_TOOL
+    ]
+    assert [span.outcome for span in tool_calls] == [
+        TraceSpanOutcome.REJECTED,
+        TraceSpanOutcome.SUCCEEDED,
+        TraceSpanOutcome.SUCCEEDED,
+        TraceSpanOutcome.SUCCEEDED,
+    ]
+    assert tool_calls[0].causes[0].reason_code == "invalid_tool_arguments"
+    assert tool_calls[0].causes[0].kind is TraceCauseKind.VALIDATION_FAILURE
+    assert execute_nodes[0].outcome is TraceSpanOutcome.REJECTED
+    assert execute_nodes[0].causes == ()
+    retry_spans = [
+        span
+        for span in spans
+        if span.details is not None and span.details.retry_number == 1
+    ]
+    assert [span.stage for span in retry_spans] == [
+        TraceStage.AGENT_2_MODEL_CALL,
+        TraceStage.AGENT_2_MODEL_DECISION,
+        TraceStage.AGENT_2_DECISION_GUARD,
+    ]
+    assert all(span.details.attempt_number == 2 for span in retry_spans)
+
+
+def test_agent2_tool_ceiling_stops_after_fourth_tool_without_fifth_model_call() -> None:
+    steps = [_normalize_paystub()] * MAX_VERIFICATION_MODEL_DECISIONS
+    traced, spans, _session = _traced_verify(
+        IncomeVerificationAgent(_ScriptedDecisionModel(list(steps))),
+        _request(),
+    )
+    untraced = IncomeVerificationAgent(
+        _ScriptedDecisionModel(list(steps))
+    ).verify(_request())
+
+    assert traced == untraced
+    assert traced.status is VerificationStatus.FAILED
+    assert traced.failure_code is VerificationFailureCode.TOOL_CALL_LIMIT_REACHED
+    assert traced.tool_call_count == MAX_VERIFICATION_TOOL_CALLS
+    guards = [
+        span
+        for span in spans
+        if span.stage is TraceStage.AGENT_2_DECISION_GUARD
+    ]
+    tool_calls = [
+        span for span in spans if span.stage is TraceStage.AGENT_2_TOOL_CALL
+    ]
+    execute_nodes = [
+        span for span in spans if span.stage is TraceStage.AGENT_2_EXECUTE_TOOL
+    ]
+    assert len(guards) == MAX_VERIFICATION_TOOL_CALLS
+    assert len(tool_calls) == MAX_VERIFICATION_TOOL_CALLS
+    assert len(execute_nodes) == MAX_VERIFICATION_TOOL_CALLS
+    assert all(span.outcome is TraceSpanOutcome.SUCCEEDED for span in tool_calls)
+    assert all(span.outcome is TraceSpanOutcome.ACCEPTED for span in guards)
+    assert [span.outcome for span in execute_nodes] == [
+        TraceSpanOutcome.SUCCEEDED,
+        TraceSpanOutcome.SUCCEEDED,
+        TraceSpanOutcome.SUCCEEDED,
+        TraceSpanOutcome.BLOCKED,
+    ]
+    assert [cause.reason_code for cause in execute_nodes[-1].causes] == [
+        "tool_call_limit_reached"
+    ]
+
+
+def test_agent2_trace_reason_fallback_cannot_change_invalid_result() -> None:
+    malformed_reason_1 = InvalidToolDecisionError(  # type: ignore[arg-type]
+        "not-an-allowlisted-reason"
+    )
+    malformed_reason_2 = InvalidToolDecisionError(  # type: ignore[arg-type]
+        "not-an-allowlisted-reason"
+    )
+    traced, spans, _session = _traced_verify(
+        IncomeVerificationAgent(
+            _ScriptedDecisionModel([malformed_reason_1, malformed_reason_2])
+        ),
+        _request(),
+    )
+    untraced = IncomeVerificationAgent(
+        _ScriptedDecisionModel(
+            [
+                InvalidToolDecisionError(  # type: ignore[arg-type]
+                    "not-an-allowlisted-reason"
+                ),
+                InvalidToolDecisionError(  # type: ignore[arg-type]
+                    "not-an-allowlisted-reason"
+                ),
+            ]
+        )
+    ).verify(_request())
+
+    assert traced == untraced
+    assert traced.failure_code is VerificationFailureCode.INVALID_MODEL_DECISION
+    rejected_calls = [
+        span for span in spans if span.stage is TraceStage.AGENT_2_MODEL_CALL
+    ]
+    assert [span.outcome for span in rejected_calls] == [
+        TraceSpanOutcome.REJECTED,
+        TraceSpanOutcome.REJECTED,
+    ]
+    assert all(
+        span.causes[0].reason_code == "invalid_model_decision"
+        for span in rejected_calls
+    )
+
+
+def test_agent2_operational_model_failure_has_nested_safe_cause() -> None:
+    traced, spans, _session = _traced_verify(
+        IncomeVerificationAgent(
+            _ScriptedDecisionModel([RuntimeError("PRIVATE MODEL SENTINEL")])
+        ),
+        _request(),
+    )
+    untraced = IncomeVerificationAgent(
+        _ScriptedDecisionModel([RuntimeError("PRIVATE MODEL SENTINEL")])
+    ).verify(_request())
+
+    assert traced == untraced
+    model_call = next(
+        span for span in spans if span.stage is TraceStage.AGENT_2_MODEL_CALL
+    )
+    model_node = next(
+        span for span in spans if span.stage is TraceStage.AGENT_2_MODEL_DECISION
+    )
+    guard = next(
+        span for span in spans if span.stage is TraceStage.AGENT_2_DECISION_GUARD
+    )
+    finalize = next(
+        span for span in spans if span.stage is TraceStage.AGENT_2_FINALIZE
+    )
+    assert model_call.outcome is TraceSpanOutcome.FAILED
+    assert model_call.causes[0].reason_code == "model_decision_failed"
+    assert model_node.outcome is TraceSpanOutcome.FAILED
+    assert model_node.causes == ()
+    assert guard.outcome is TraceSpanOutcome.BLOCKED
+    assert guard.causes == ()
+    assert finalize.outcome is TraceSpanOutcome.FAILED
+    assert finalize.causes == ()
+    assert "PRIVATE MODEL SENTINEL" not in "".join(
+        span.model_dump_json() for span in spans
+    )
+
+
+def test_agent2_trace_export_failure_does_not_change_happy_result() -> None:
+    expected = IncomeVerificationAgent(
+        _ScriptedDecisionModel(_happy_steps())
+    ).verify(_request())
+    agent = IncomeVerificationAgent(_ScriptedDecisionModel(_happy_steps()))
+    session = ReviewTraceSession(_UnavailableTraceSink())
+    root = session.start_root()
+    agent_parent = root.start_child(TraceStage.AGENT_2_VERIFICATION)
+
+    actual = agent.verify_with_trace_parent(
+        _request(),
+        trace_parent=agent_parent,
+    )
+    agent_parent.finish(TraceSpanOutcome.SUCCEEDED)
+    root.finish(TraceSpanOutcome.SUCCEEDED)
+
+    assert actual == expected
+    assert session.export_failure_count == 22
+    assert agent._artifacts == {}
+
+
+@pytest.mark.parametrize("normalized_count", [0, 1, 2])
+@pytest.mark.parametrize("comparison_state", ["none", "rejected", "succeeded"])
+def test_prompt_progress_tracks_sources_and_only_successful_comparisons(
+    normalized_count: int, comparison_state: str,
+) -> None:
+    from financial_reviewer.agents.agent2_verification import (
+        NormalizedIncomeDescriptor, ToolObservationCode, ToolObservationStatus,
+        VerificationToolObservation,
+    )
+
+    context = IncomeVerificationAgent._decision_context(_request(), {}, [], 0)
+    normalized = tuple(
+        NormalizedIncomeDescriptor(
+            normalized_ref="norm_" + str(index + 1) * 32,
+            source_evidence_ref=item.evidence_ref,
+            document_type=item.document_type,
+        )
+        for index, item in enumerate(context.evidence[:normalized_count])
+    )
+    observations = [VerificationToolObservation(
+        status=ToolObservationStatus.SUCCEEDED,
+        code=ToolObservationCode.TOOL_COMPLETED,
+        tool_name=VerificationToolName.NORMALIZE_PAYSTUB_INCOME,
+    )]
+    if comparison_state != "none":
+        observations.append(VerificationToolObservation(
+            status=ToolObservationStatus(comparison_state),
+            code=(ToolObservationCode.TOOL_COMPLETED if comparison_state == "succeeded"
+                  else ToolObservationCode.INVALID_TOOL_ARGUMENTS),
+            tool_name=VerificationToolName.COMPARE_INCOME_SOURCES,
+        ))
+    context = context.model_copy(update={
+        "normalized_income": normalized, "observations": tuple(observations),
+    })
+    prompt = OllamaIncomeToolDecisionModel._build_prompt(context)
+    pending_json = prompt.split("Sources still requiring normalization: ", 1)[1].split("\n", 1)[0]
+    pending = json.loads(pending_json)
+    assert [item["evidence_ref"] for item in pending] == [
+        item.evidence_ref for item in context.evidence[normalized_count:]
+    ]
+    expected = "true" if comparison_state == "succeeded" else "false"
+    assert "Successful income comparison exists: " + expected in prompt
+    assert json.loads(prompt.split("Safe decision context JSON: ", 1)[1]) == context.model_dump(mode="json")
+    assert all(secret not in prompt for secret in ("6000.00", "72000.00", '"amount"', '"provenance"'))

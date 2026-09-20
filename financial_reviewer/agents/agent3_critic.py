@@ -35,7 +35,21 @@ from financial_reviewer.agents.agent2_verification import (
     VerificationStatus,
 )
 from financial_reviewer.foundation.schemas import DocumentType, StrictModel
-from financial_reviewer.local.model import LocalModelError, OllamaModel
+from financial_reviewer.local.model import (
+    LocalModelError,
+    OllamaModel,
+    _capture_local_model_usage,
+    _LocalModelUsage,
+)
+from financial_reviewer.local.telemetry import (
+    ReviewTraceSpan,
+    SanitizedTraceCause,
+    SanitizedTraceDetails,
+    TelemetryReasonCode,
+    TraceCauseKind,
+    TraceSpanOutcome,
+    TraceStage,
+)
 
 
 MAX_CRITIC_MODEL_ATTEMPTS = 2
@@ -91,6 +105,17 @@ class InvalidCriticDecisionReason(str, Enum):
     MALFORMED_JSON = "malformed_json"
     DUPLICATE_JSON_KEY = "duplicate_json_key"
     SCHEMA_VIOLATION = "schema_violation"
+
+
+_INVALID_DECISION_TRACE_REASON: dict[
+    InvalidCriticDecisionReason,
+    TelemetryReasonCode,
+] = {
+    InvalidCriticDecisionReason.INVALID_CONTEXT: "invalid_model_context",
+    InvalidCriticDecisionReason.MALFORMED_JSON: "malformed_model_json",
+    InvalidCriticDecisionReason.DUPLICATE_JSON_KEY: "duplicate_model_json_key",
+    InvalidCriticDecisionReason.SCHEMA_VIOLATION: "model_schema_violation",
+}
 
 
 class CriticSourceSummary(StrictModel):
@@ -262,6 +287,43 @@ class CriticInputError(ValueError):
     """Sanitized input rejection raised before any critic model call."""
 
 
+class _CriticAttemptUsageRecorder:
+    """Retain at most one safe Ollama usage pair for the active attempt."""
+
+    __slots__ = ("usage",)
+
+    def __init__(self) -> None:
+        self.usage: _LocalModelUsage | None = None
+
+    def record_local_model_usage(self, usage: _LocalModelUsage) -> None:
+        """Capture the first bounded pair without any prompt or model output."""
+
+        if self.usage is None:
+            self.usage = usage
+
+    def trace_details(self, attempt_number: int) -> SanitizedTraceDetails:
+        """Map Ollama names into the trace schema's generic token counters."""
+
+        input_token_count = (
+            self.usage.prompt_eval_count if self.usage is not None else None
+        )
+        output_token_count = self.usage.eval_count if self.usage is not None else None
+        if attempt_number == 1:
+            return SanitizedTraceDetails(
+                attempt_number=1,
+                input_token_count=input_token_count,
+                output_token_count=output_token_count,
+            )
+        if attempt_number == 2:
+            return SanitizedTraceDetails(
+                attempt_number=2,
+                retry_number=1,
+                input_token_count=input_token_count,
+                output_token_count=output_token_count,
+            )
+        raise RuntimeError("critic model attempt exceeds the trace contract")
+
+
 @runtime_checkable
 class CriticDecisionModel(Protocol):
     """Injected decision boundary implemented by local Ollama in production."""
@@ -430,7 +492,33 @@ class IncomeReviewCriticAgent:
         return type(self._decision_model) is OllamaCriticDecisionModel
 
     def critique(self, request: CriticReviewRequest) -> CriticResult:
-        """Validate input, enforce one repair, and return no unguarded decision."""
+        """Run without tracing while preserving the established public boundary."""
+
+        return self._critique(request, trace_parent=None)
+
+    def critique_with_trace_parent(
+        self,
+        request: CriticReviewRequest,
+        *,
+        trace_parent: ReviewTraceSpan,
+    ) -> CriticResult:
+        """Run with direct initial/repair children beneath the Critic span."""
+
+        if not isinstance(trace_parent, ReviewTraceSpan):
+            raise TypeError("critic trace parent must be a ReviewTraceSpan")
+        if trace_parent.stage is not TraceStage.AGENT_3_CRITIC:
+            raise TypeError("critic requires its Critic trace parent")
+        if trace_parent.is_complete:
+            raise RuntimeError("critic trace parent is already complete")
+        return self._critique(request, trace_parent=trace_parent)
+
+    def _critique(
+        self,
+        request: CriticReviewRequest,
+        *,
+        trace_parent: ReviewTraceSpan | None,
+    ) -> CriticResult:
+        """Validate input, enforce one repair, and close every attempted span."""
 
         safe_request = self._revalidate_request(request)
         if safe_request.verification_status is VerificationStatus.FAILED:
@@ -448,12 +536,41 @@ class IncomeReviewCriticAgent:
                 attempt_number=attempt_number,
                 repair_reason=repair_reason,
             )
+            stage = (
+                TraceStage.AGENT_3_MODEL_INITIAL
+                if attempt_number == 1
+                else TraceStage.AGENT_3_MODEL_REPAIR
+            )
+            attempt_span = (
+                trace_parent.start_child(stage) if trace_parent is not None else None
+            )
+            usage_recorder = _CriticAttemptUsageRecorder()
             try:
-                proposed = self._decision_model.decide(context)
-            except InvalidCriticDecisionError:
+                with _capture_local_model_usage(usage_recorder):
+                    proposed = self._decision_model.decide(context)
+            except InvalidCriticDecisionError as error:
+                self._finish_attempt_span(
+                    attempt_span,
+                    usage_recorder,
+                    attempt_number=attempt_number,
+                    outcome=TraceSpanOutcome.REJECTED,
+                    cause_kind=TraceCauseKind.VALIDATION_FAILURE,
+                    reason_code=_INVALID_DECISION_TRACE_REASON.get(
+                        error.reason,
+                        "invalid_model_output",
+                    ),
+                )
                 repair_reason = CriticRepairReason.INVALID_MODEL_OUTPUT
                 continue
             except Exception:
+                self._finish_attempt_span(
+                    attempt_span,
+                    usage_recorder,
+                    attempt_number=attempt_number,
+                    outcome=TraceSpanOutcome.FAILED,
+                    cause_kind=TraceCauseKind.TECHNICAL_FAILURE,
+                    reason_code="model_decision_failed",
+                )
                 return CriticResult(
                     status=CriticStatus.FAILED,
                     attempt_count=attempt_number,
@@ -465,15 +582,37 @@ class IncomeReviewCriticAgent:
                     proposed.model_dump(mode="python", warnings="none")
                 )
             except (AttributeError, TypeError, ValueError, ValidationError):
+                self._finish_attempt_span(
+                    attempt_span,
+                    usage_recorder,
+                    attempt_number=attempt_number,
+                    outcome=TraceSpanOutcome.REJECTED,
+                    cause_kind=TraceCauseKind.VALIDATION_FAILURE,
+                    reason_code="invalid_model_output",
+                )
                 repair_reason = CriticRepairReason.INVALID_MODEL_OUTPUT
                 continue
             if self._is_compatible(safe_request.verification_status, decision):
+                self._finish_attempt_span(
+                    attempt_span,
+                    usage_recorder,
+                    attempt_number=attempt_number,
+                    outcome=TraceSpanOutcome.SUCCEEDED,
+                )
                 return CriticResult(
                     status=CriticStatus.COMPLETED,
                     decision=decision,
                     attempt_count=attempt_number,
                     repair_count=attempt_number - 1,
                 )
+            self._finish_attempt_span(
+                attempt_span,
+                usage_recorder,
+                attempt_number=attempt_number,
+                outcome=TraceSpanOutcome.REJECTED,
+                cause_kind=TraceCauseKind.POLICY_BLOCK,
+                reason_code="contradictory_decision",
+            )
             repair_reason = CriticRepairReason.CONTRADICTORY_DECISION
 
         return CriticResult(
@@ -481,6 +620,37 @@ class IncomeReviewCriticAgent:
             attempt_count=MAX_CRITIC_MODEL_ATTEMPTS,
             repair_count=MAX_CRITIC_REPAIR_ATTEMPTS,
             failure_code=CriticFailureCode.REPAIR_EXHAUSTED,
+        )
+
+    @staticmethod
+    def _finish_attempt_span(
+        span: ReviewTraceSpan | None,
+        usage_recorder: _CriticAttemptUsageRecorder,
+        *,
+        attempt_number: int,
+        outcome: TraceSpanOutcome,
+        cause_kind: TraceCauseKind | None = None,
+        reason_code: TelemetryReasonCode | None = None,
+    ) -> None:
+        """Complete one optional child with only closed operational evidence."""
+
+        if span is None:
+            return
+        if (cause_kind is None) != (reason_code is None):
+            raise RuntimeError("critic trace cause is incomplete")
+        causes: tuple[SanitizedTraceCause, ...] = ()
+        if cause_kind is not None and reason_code is not None:
+            causes = (
+                SanitizedTraceCause(
+                    origin_stage=span.stage,
+                    kind=cause_kind,
+                    reason_code=reason_code,
+                ),
+            )
+        span.finish(
+            outcome,
+            causes=causes,
+            details=usage_recorder.trace_details(attempt_number),
         )
 
     @staticmethod

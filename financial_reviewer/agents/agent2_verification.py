@@ -23,6 +23,7 @@ from __future__ import annotations
 import hashlib
 import json
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from decimal import Decimal, ROUND_HALF_UP
 from enum import Enum
@@ -46,7 +47,20 @@ from financial_reviewer.foundation.schemas import (
     StrictModel,
     ValidatedExtraction,
 )
-from financial_reviewer.local.model import LocalModelError, OllamaModel
+from financial_reviewer.local.model import (
+    LocalModelError,
+    OllamaModel,
+    _capture_local_model_usage,
+    _LocalModelUsage,
+)
+from financial_reviewer.local.telemetry import (
+    ReviewTraceSpan,
+    SanitizedTraceCause,
+    SanitizedTraceDetails,
+    TraceCauseKind,
+    TraceSpanOutcome,
+    TraceStage,
+)
 
 
 # The happy path uses three tools: normalize the paystub, normalize the W-2,
@@ -63,7 +77,7 @@ MAX_INVALID_DECISIONS = 1
 AGENT2_GRAPH_RECURSION_LIMIT = 20
 # No business tolerance is invented for the first synthetic increment.
 COMPARISON_POLICY_ID = "synthetic_exact_v1"
-AGENT2_DECISION_PROMPT_VERSION = "agent2-tool-selection-v1"
+AGENT2_DECISION_PROMPT_VERSION = "agent2-tool-selection-v2"
 _OLLAMA_TASK_NAME = "agent2_income_verification"
 _CENT = Decimal("0.01")
 _PERCENT = Decimal("0.01")
@@ -157,6 +171,27 @@ class InvalidToolDecisionReason(str, Enum):
     MALFORMED_JSON = "malformed_json"
     DUPLICATE_JSON_KEY = "duplicate_json_key"
     SCHEMA_VIOLATION = "schema_violation"
+
+
+_INVALID_DECISION_TRACE_REASON = {
+    InvalidToolDecisionReason.INVALID_CONTEXT: "invalid_model_context",
+    InvalidToolDecisionReason.MALFORMED_JSON: "malformed_model_json",
+    InvalidToolDecisionReason.DUPLICATE_JSON_KEY: "duplicate_model_json_key",
+    InvalidToolDecisionReason.SCHEMA_VIOLATION: "model_schema_violation",
+}
+
+
+@dataclass(slots=True)
+class _Agent2ModelUsageRecorder:
+    """Keep one already-validated token pair private to one model call."""
+
+    usage: _LocalModelUsage | None = None
+
+    def record_local_model_usage(self, usage: _LocalModelUsage) -> None:
+        """Accept the model boundary's bounded counters without call content."""
+
+        if type(usage) is _LocalModelUsage and self.usage is None:
+            self.usage = usage
 
 
 class DecisionAction(str, Enum):
@@ -543,6 +578,29 @@ class OllamaIncomeToolDecisionModel:
         """Build the explicit DO/DON'T contract around amount-free JSON state."""
 
         context_json = context.model_dump_json()
+        # Summarize only already-validated, amount-free state. The model still
+        # proposes an action; the executor remains the authorization boundary.
+        normalized_sources = {
+            item.source_evidence_ref for item in context.normalized_income
+        }
+        pending = [
+            item.model_dump(mode="json")
+            for item in context.evidence
+            if item.evidence_ref not in normalized_sources
+        ]
+        compared = any(
+            observation.status is ToolObservationStatus.SUCCEEDED
+            and observation.tool_name is VerificationToolName.COMPARE_INCOME_SOURCES
+            for observation in context.observations
+        )
+        progress_summary = (
+            "CURRENT PROGRESS (derived from validated context):\n"
+            + "Sources still requiring normalization: " + json.dumps(pending) + "\n"
+            + "Successful income comparison exists: " + str(compared).lower() + "\n"
+            + "If sources still require normalization, choose the matching normalization tool for one of them. "
+            + "If none remain and comparison is false, compare the two normalized results. "
+            + "A successful normalization alone does not permit complete.\n"
+        )
         return (
             "You are the local Income Verification Agent tool selector.\n"
             f"Prompt version: {AGENT2_DECISION_PROMPT_VERSION}\n"
@@ -564,6 +622,7 @@ class OllamaIncomeToolDecisionModel:
             "- Select an undeclared tool or include undeclared fields.\n"
             "- Repeat a successful tool call.\n"
             "Return only JSON matching the supplied response schema.\n"
+            f"{progress_summary}"
             f"Safe decision context JSON: {context_json}"
         )
 
@@ -690,6 +749,8 @@ class _VerificationRunArtifacts:
     """Private financial data and decisions for exactly one Agent 2 run."""
 
     request: object = field(repr=False)
+    trace_parent: ReviewTraceSpan | None = field(default=None, repr=False)
+    active_node_span: ReviewTraceSpan | None = field(default=None, repr=False)
     validated_request: IncomeVerificationRequest | None = field(default=None, repr=False)
     private_evidence: dict[str, IncomeEvidence] = field(default_factory=dict, repr=False)
     normalized: dict[str, NormalizedIncome] = field(default_factory=dict, repr=False)
@@ -700,6 +761,7 @@ class _VerificationRunArtifacts:
     )
     proposed_decision: object | None = field(default=None, repr=False)
     decision_error: Literal["invalid", "operational"] | None = None
+    invalid_decision_reason: InvalidToolDecisionReason | None = None
     input_error: bool = False
     result: IncomeVerificationResult | None = field(default=None, repr=False)
 
@@ -744,9 +806,38 @@ class IncomeVerificationAgent:
     def verify(self, request: IncomeVerificationRequest) -> IncomeVerificationResult:
         """Invoke the graph and delete every private artifact on all exit paths."""
 
+        return self._verify(request, trace_parent=None)
+
+    def verify_with_trace_parent(
+        self,
+        request: IncomeVerificationRequest,
+        *,
+        trace_parent: ReviewTraceSpan,
+    ) -> IncomeVerificationResult:
+        """Run beneath an existing private span without changing graph state."""
+
+        if not isinstance(trace_parent, ReviewTraceSpan):
+            raise TypeError("Agent 2 requires a valid trace parent")
+        if trace_parent.stage is not TraceStage.AGENT_2_VERIFICATION:
+            raise TypeError("Agent 2 requires its verification trace parent")
+        if trace_parent.is_complete:
+            raise RuntimeError("Agent 2 trace parent is already complete")
+        return self._verify(request, trace_parent=trace_parent)
+
+    def _verify(
+        self,
+        request: IncomeVerificationRequest,
+        *,
+        trace_parent: ReviewTraceSpan | None,
+    ) -> IncomeVerificationResult:
+        """Shared graph invocation for traced orchestration and standalone use."""
+
         run_token = f"run_{uuid4().hex}"
         with self._artifact_lock:
-            self._artifacts[run_token] = _VerificationRunArtifacts(request=request)
+            self._artifacts[run_token] = _VerificationRunArtifacts(
+                request=request,
+                trace_parent=trace_parent,
+            )
         initial = _CallbackSafeVerificationState(run_token=run_token).model_dump(
             mode="python",
             warnings="none",
@@ -778,11 +869,41 @@ class IncomeVerificationAgent:
         """Compile the five-node decision/tool graph with explicit loop routes."""
 
         builder = StateGraph(VerificationWorkflowState)
-        builder.add_node("validate_request", self._validate_request_node)
-        builder.add_node("model_decision", self._model_decision_node)
-        builder.add_node("decision_guard", self._decision_guard_node)
-        builder.add_node("execute_tool", self._execute_tool_node)
-        builder.add_node("finalize", self._finalize_node)
+        builder.add_node(
+            "validate_request",
+            self._traced_node(
+                TraceStage.AGENT_2_REQUEST_VALIDATION,
+                self._validate_request_node,
+            ),
+        )
+        builder.add_node(
+            "model_decision",
+            self._traced_node(
+                TraceStage.AGENT_2_MODEL_DECISION,
+                self._model_decision_node,
+            ),
+        )
+        builder.add_node(
+            "decision_guard",
+            self._traced_node(
+                TraceStage.AGENT_2_DECISION_GUARD,
+                self._decision_guard_node,
+            ),
+        )
+        builder.add_node(
+            "execute_tool",
+            self._traced_node(
+                TraceStage.AGENT_2_EXECUTE_TOOL,
+                self._execute_tool_node,
+            ),
+        )
+        builder.add_node(
+            "finalize",
+            self._traced_node(
+                TraceStage.AGENT_2_FINALIZE,
+                self._finalize_node,
+            ),
+        )
         builder.add_edge(START, "validate_request")
         builder.add_conditional_edges(
             "validate_request",
@@ -806,6 +927,395 @@ class IncomeVerificationAgent:
         )
         builder.add_edge("finalize", END)
         return builder.compile(checkpointer=False, name="income_verification_agent")
+
+    def _traced_node(
+        self,
+        stage: TraceStage,
+        operation: Callable[
+            [VerificationWorkflowState],
+            VerificationWorkflowState,
+        ],
+    ) -> Callable[[VerificationWorkflowState], VerificationWorkflowState]:
+        """Trace one graph-node execution without putting handles in state."""
+
+        def traced(
+            state: VerificationWorkflowState,
+        ) -> VerificationWorkflowState:
+            artifact = self._artifact(state)
+            trace_parent = artifact.trace_parent
+            if trace_parent is None:
+                return operation(state)
+            if artifact.active_node_span is not None:
+                raise RuntimeError("another Agent 2 trace node is already active")
+
+            invalid_before = state.get("invalid_decision_count", 0)
+            observations_before = len(artifact.observations)
+            failure_before = state.get("failure_code")
+            retry_number = self._retry_number(artifact)
+            try:
+                details_before = self._node_details(
+                    stage,
+                    state,
+                    artifact,
+                    retry_number=retry_number,
+                    before_operation=True,
+                )
+            except Exception:
+                # Optional telemetry derivation cannot change the agent route.
+                return operation(state)
+
+            node_span = trace_parent.start_child(stage)
+            artifact.active_node_span = node_span
+            try:
+                try:
+                    update = operation(state)
+                except Exception:
+                    node_span.finish(
+                        TraceSpanOutcome.FAILED,
+                        causes=(
+                            self._trace_cause(
+                                stage,
+                                TraceCauseKind.TECHNICAL_FAILURE,
+                                "internal_failure",
+                            ),
+                        ),
+                        details=details_before,
+                    )
+                    raise
+
+                effective_state: VerificationWorkflowState = {**state, **update}
+                try:
+                    details = (
+                        details_before
+                        if stage
+                        in {
+                            TraceStage.AGENT_2_DECISION_GUARD,
+                            TraceStage.AGENT_2_EXECUTE_TOOL,
+                        }
+                        else self._node_details(
+                            stage,
+                            effective_state,
+                            artifact,
+                            retry_number=retry_number,
+                            before_operation=False,
+                        )
+                    )
+                except Exception:
+                    details = details_before
+                try:
+                    outcome, causes = self._node_trace_result(
+                        stage,
+                        effective_state,
+                        artifact,
+                        invalid_before=invalid_before,
+                        observations_before=observations_before,
+                        failure_before=failure_before,
+                    )
+                except Exception:
+                    node_span.finish(
+                        TraceSpanOutcome.FAILED,
+                        causes=(
+                            self._trace_cause(
+                                stage,
+                                TraceCauseKind.TECHNICAL_FAILURE,
+                                "internal_failure",
+                            ),
+                        ),
+                        details=details,
+                    )
+                    return update
+                node_span.finish(outcome, causes=causes, details=details)
+                return update
+            finally:
+                artifact.active_node_span = None
+
+        return traced
+
+    @staticmethod
+    def _trace_cause(
+        stage: TraceStage,
+        kind: TraceCauseKind,
+        reason_code: str,
+    ) -> SanitizedTraceCause:
+        """Build one closed diagnostic without exception or payload text."""
+
+        return SanitizedTraceCause(
+            origin_stage=stage,
+            kind=kind,
+            reason_code=reason_code,
+        )
+
+    @staticmethod
+    def _retry_number(artifact: _VerificationRunArtifacts) -> Literal[1] | None:
+        """Mark only the model attempt immediately following one rejection."""
+
+        if (
+            artifact.observations
+            and artifact.observations[-1].status is ToolObservationStatus.REJECTED
+        ):
+            return 1
+        return None
+
+    @staticmethod
+    def _decision_trace_values(
+        candidate: object,
+    ) -> tuple[str | None, str | None]:
+        """Select only validated action and tool enum values for tracing."""
+
+        if type(candidate) is not VerificationToolDecision:
+            return None, None
+        try:
+            action = candidate.action
+            tool = candidate.tool_name
+        except Exception:
+            return None, None
+        if action is DecisionAction.COMPLETE and tool is None:
+            return action.value, None
+        if action is DecisionAction.CALL_TOOL and isinstance(
+            tool,
+            VerificationToolName,
+        ):
+            return action.value, tool.value
+        return None, None
+
+    def _model_call_details(
+        self,
+        *,
+        attempt_number: int,
+        retry_number: Literal[1] | None,
+        candidate: object,
+        usage_recorder: _Agent2ModelUsageRecorder,
+    ) -> SanitizedTraceDetails:
+        """Build best-effort safe model metrics without affecting the decision."""
+
+        action, tool_name = self._decision_trace_values(candidate)
+        input_tokens: int | None = None
+        output_tokens: int | None = None
+        usage = usage_recorder.usage
+        if type(usage) is _LocalModelUsage:
+            input_tokens = usage.prompt_eval_count
+            output_tokens = usage.eval_count
+        try:
+            return SanitizedTraceDetails(
+                attempt_number=attempt_number,
+                decision_action=action,
+                tool_name=tool_name,
+                retry_number=retry_number,
+                input_token_count=input_tokens,
+                output_token_count=output_tokens,
+            )
+        except Exception:
+            # A future usage adapter cannot turn a valid model decision into a
+            # financial-review failure; the mandatory attempt number is enough.
+            return SanitizedTraceDetails(
+                attempt_number=attempt_number,
+                retry_number=retry_number,
+            )
+
+    def _node_details(
+        self,
+        stage: TraceStage,
+        state: VerificationWorkflowState,
+        artifact: _VerificationRunArtifacts,
+        *,
+        retry_number: Literal[1] | None,
+        before_operation: bool,
+    ) -> SanitizedTraceDetails | None:
+        """Create stage-constrained details from private closed control values."""
+
+        if stage is TraceStage.AGENT_2_MODEL_DECISION:
+            attempt = state.get("model_decision_count", 0)
+            if before_operation:
+                attempt += 1
+            action, tool_name = self._decision_trace_values(
+                artifact.proposed_decision
+            )
+            return SanitizedTraceDetails(
+                attempt_number=attempt,
+                decision_action=action,
+                tool_name=tool_name,
+                retry_number=retry_number,
+            )
+        if stage is TraceStage.AGENT_2_DECISION_GUARD:
+            action, tool_name = self._decision_trace_values(
+                artifact.proposed_decision
+            )
+            return SanitizedTraceDetails(
+                attempt_number=state.get("model_decision_count", 0),
+                decision_action=action,
+                tool_name=tool_name,
+                retry_number=retry_number,
+            )
+        if stage is TraceStage.AGENT_2_EXECUTE_TOOL:
+            _action, tool_name = self._decision_trace_values(
+                artifact.proposed_decision
+            )
+            if tool_name is None:
+                raise RuntimeError("Agent 2 execute node has no validated tool")
+            call_number = state.get("tool_call_count", 0)
+            if before_operation:
+                call_number += 1
+            return SanitizedTraceDetails(
+                tool_call_number=call_number,
+                tool_name=tool_name,
+            )
+        return None
+
+    def _node_trace_result(
+        self,
+        stage: TraceStage,
+        state: VerificationWorkflowState,
+        artifact: _VerificationRunArtifacts,
+        *,
+        invalid_before: int,
+        observations_before: int,
+        failure_before: VerificationFailureCode | None,
+    ) -> tuple[TraceSpanOutcome, tuple[SanitizedTraceCause, ...]]:
+        """Map an existing node transition to closed observability semantics."""
+
+        failure = state.get("failure_code")
+        if stage is TraceStage.AGENT_2_REQUEST_VALIDATION:
+            if state.get("request_validated") is True:
+                return TraceSpanOutcome.ACCEPTED, ()
+            return TraceSpanOutcome.REJECTED, (
+                self._trace_cause(
+                    stage,
+                    TraceCauseKind.VALIDATION_FAILURE,
+                    "required_income_evidence_invalid",
+                ),
+            )
+
+        if stage is TraceStage.AGENT_2_MODEL_DECISION:
+            if artifact.decision_error == "invalid":
+                return TraceSpanOutcome.REJECTED, ()
+            if artifact.decision_error == "operational":
+                return TraceSpanOutcome.FAILED, ()
+            return TraceSpanOutcome.SUCCEEDED, ()
+
+        if stage is TraceStage.AGENT_2_DECISION_GUARD:
+            immediate = self._new_rejection_cause(
+                stage,
+                artifact,
+                observations_before=observations_before,
+            )
+            if failure is VerificationFailureCode.MODEL_DECISION_FAILED:
+                return TraceSpanOutcome.BLOCKED, ()
+            if failure is VerificationFailureCode.TOOL_CALL_LIMIT_REACHED:
+                return TraceSpanOutcome.BLOCKED, (
+                    self._trace_cause(
+                        stage,
+                        TraceCauseKind.POLICY_BLOCK,
+                        "tool_call_limit_reached",
+                    ),
+                )
+            if failure is VerificationFailureCode.INVALID_MODEL_DECISION:
+                causes = tuple(
+                    cause
+                    for cause in (
+                        immediate,
+                        self._trace_cause(
+                            stage,
+                            TraceCauseKind.VALIDATION_FAILURE,
+                            "invalid_model_decision",
+                        ),
+                    )
+                    if cause is not None
+                )
+                unique = tuple(
+                    dict.fromkeys(
+                        (
+                            cause.origin_stage,
+                            cause.kind,
+                            cause.reason_code,
+                        )
+                        for cause in causes
+                    )
+                )
+                return TraceSpanOutcome.FAILED, tuple(
+                    SanitizedTraceCause(
+                        origin_stage=origin,
+                        kind=kind,
+                        reason_code=reason,
+                    )
+                    for origin, kind, reason in unique
+                )
+            if state.get("invalid_decision_count", 0) > invalid_before:
+                return (
+                    TraceSpanOutcome.REJECTED,
+                    (immediate,) if immediate is not None else (),
+                )
+            return TraceSpanOutcome.ACCEPTED, ()
+
+        if stage is TraceStage.AGENT_2_EXECUTE_TOOL:
+            if failure is VerificationFailureCode.TOOL_CALL_LIMIT_REACHED:
+                return TraceSpanOutcome.BLOCKED, (
+                    self._trace_cause(
+                        stage,
+                        TraceCauseKind.POLICY_BLOCK,
+                        "tool_call_limit_reached",
+                    ),
+                )
+            if failure is not None:
+                return TraceSpanOutcome.FAILED, ()
+            if state.get("invalid_decision_count", 0) > invalid_before:
+                return TraceSpanOutcome.REJECTED, ()
+            return TraceSpanOutcome.SUCCEEDED, ()
+
+        if stage is TraceStage.AGENT_2_FINALIZE:
+            if artifact.input_error:
+                return TraceSpanOutcome.REJECTED, (
+                    self._trace_cause(
+                        stage,
+                        TraceCauseKind.VALIDATION_FAILURE,
+                        "required_income_evidence_invalid",
+                    ),
+                )
+            if failure is not None:
+                causes: tuple[SanitizedTraceCause, ...] = ()
+                if failure_before is None:
+                    causes = (
+                        self._trace_cause(
+                            stage,
+                            TraceCauseKind.TECHNICAL_FAILURE,
+                            failure.value,
+                        ),
+                    )
+                return TraceSpanOutcome.FAILED, causes
+            return TraceSpanOutcome.SUCCEEDED, ()
+
+        raise RuntimeError("unsupported Agent 2 trace stage")
+
+    def _new_rejection_cause(
+        self,
+        stage: TraceStage,
+        artifact: _VerificationRunArtifacts,
+        *,
+        observations_before: int,
+    ) -> SanitizedTraceCause | None:
+        """Map only a rejection created by the current graph-node execution."""
+
+        if len(artifact.observations) <= observations_before:
+            return None
+        observation = artifact.observations[-1]
+        mappings = {
+            ToolObservationCode.INVALID_DECISION: (
+                TraceCauseKind.VALIDATION_FAILURE,
+                "invalid_model_decision",
+            ),
+            ToolObservationCode.INVALID_TOOL_ARGUMENTS: (
+                TraceCauseKind.VALIDATION_FAILURE,
+                "invalid_tool_arguments",
+            ),
+            ToolObservationCode.PREMATURE_COMPLETION: (
+                TraceCauseKind.POLICY_BLOCK,
+                "premature_completion",
+            ),
+        }
+        mapped = mappings.get(observation.code)
+        if mapped is None:
+            return None
+        kind, reason = mapped
+        return self._trace_cause(stage, kind, reason)
 
     def _artifact(
         self,
@@ -865,14 +1375,76 @@ class IncomeVerificationAgent:
             artifact.observations,
             state.get("tool_call_count", 0),
         )
+        retry_number = self._retry_number(artifact)
         artifact.proposed_decision = None
         artifact.decision_error = None
+        artifact.invalid_decision_reason = None
+        call_span = (
+            artifact.active_node_span.start_child(TraceStage.AGENT_2_MODEL_CALL)
+            if artifact.active_node_span is not None
+            else None
+        )
+        usage_recorder = _Agent2ModelUsageRecorder()
+        usage_context = None
         try:
+            try:
+                usage_context = _capture_local_model_usage(usage_recorder)
+                usage_context.__enter__()
+            except Exception:
+                usage_context = None
             artifact.proposed_decision = self._decision_model.decide(context)
-        except InvalidToolDecisionError:
+        except InvalidToolDecisionError as error:
             artifact.decision_error = "invalid"
+            artifact.invalid_decision_reason = error.reason
         except Exception:
             artifact.decision_error = "operational"
+        finally:
+            if usage_context is not None:
+                try:
+                    usage_context.__exit__(None, None, None)
+                except Exception:
+                    pass
+
+        if call_span is not None:
+            call_details = self._model_call_details(
+                attempt_number=decision_count,
+                retry_number=retry_number,
+                candidate=artifact.proposed_decision,
+                usage_recorder=usage_recorder,
+            )
+            if artifact.decision_error == "invalid":
+                reason = _INVALID_DECISION_TRACE_REASON.get(
+                    artifact.invalid_decision_reason,
+                    "invalid_model_decision",
+                )
+                call_span.finish(
+                    TraceSpanOutcome.REJECTED,
+                    causes=(
+                        self._trace_cause(
+                            TraceStage.AGENT_2_MODEL_CALL,
+                            TraceCauseKind.VALIDATION_FAILURE,
+                            reason,
+                        ),
+                    ),
+                    details=call_details,
+                )
+            elif artifact.decision_error == "operational":
+                call_span.finish(
+                    TraceSpanOutcome.FAILED,
+                    causes=(
+                        self._trace_cause(
+                            TraceStage.AGENT_2_MODEL_CALL,
+                            TraceCauseKind.TECHNICAL_FAILURE,
+                            "model_decision_failed",
+                        ),
+                    ),
+                    details=call_details,
+                )
+            else:
+                call_span.finish(
+                    TraceSpanOutcome.SUCCEEDED,
+                    details=call_details,
+                )
         return {
             "model_decision_count": decision_count,
             "decision_ready": artifact.decision_error is None,
@@ -966,6 +1538,18 @@ class IncomeVerificationAgent:
             )
 
         tool_call_count = state.get("tool_call_count", 0) + 1
+        tool_name = decision.tool_name
+        if tool_name is None:
+            raise RuntimeError("Agent 2 tool decision has no tool name")
+        call_details = SanitizedTraceDetails(
+            tool_call_number=tool_call_count,
+            tool_name=tool_name.value,
+        )
+        call_span = (
+            artifact.active_node_span.start_child(TraceStage.AGENT_2_TOOL_CALL)
+            if artifact.active_node_span is not None
+            else None
+        )
         try:
             observation = self._execute_tool(
                 decision,
@@ -974,6 +1558,18 @@ class IncomeVerificationAgent:
                 artifact.comparisons,
             )
         except _ToolExecutionError:
+            if call_span is not None:
+                call_span.finish(
+                    TraceSpanOutcome.REJECTED,
+                    causes=(
+                        self._trace_cause(
+                            TraceStage.AGENT_2_TOOL_CALL,
+                            TraceCauseKind.VALIDATION_FAILURE,
+                            "invalid_tool_arguments",
+                        ),
+                    ),
+                    details=call_details,
+                )
             return self._rejection_update(
                 artifact,
                 state,
@@ -981,9 +1577,43 @@ class IncomeVerificationAgent:
                 tool_name=decision.tool_name,
                 tool_call_count=tool_call_count,
             )
+        except Exception:
+            if call_span is not None:
+                call_span.finish(
+                    TraceSpanOutcome.FAILED,
+                    causes=(
+                        self._trace_cause(
+                            TraceStage.AGENT_2_TOOL_CALL,
+                            TraceCauseKind.TECHNICAL_FAILURE,
+                            "internal_failure",
+                        ),
+                    ),
+                    details=call_details,
+                )
+            raise
+        else:
+            if call_span is not None:
+                call_span.finish(
+                    TraceSpanOutcome.SUCCEEDED,
+                    details=call_details,
+                )
 
         artifact.observations.append(observation)
         artifact.proposed_decision = None
+        comparison_completed_on_last_allowed_call = (
+            decision.tool_name is VerificationToolName.COMPARE_INCOME_SOURCES
+            and observation.comparison_result is not None
+        )
+        if (
+            tool_call_count >= MAX_VERIFICATION_TOOL_CALLS
+            and not comparison_completed_on_last_allowed_call
+        ):
+            return self._failure_update(
+                artifact,
+                VerificationFailureCode.TOOL_CALL_LIMIT_REACHED,
+                state,
+                tool_call_count=tool_call_count,
+            )
         if state.get("model_decision_count", 0) >= MAX_VERIFICATION_MODEL_DECISIONS:
             return self._failure_update(
                 artifact,
@@ -1068,6 +1698,14 @@ class IncomeVerificationAgent:
             return self._failure_update(
                 artifact,
                 VerificationFailureCode.INVALID_MODEL_DECISION,
+                state,
+                tool_call_count=calls,
+                invalid_decision_count=invalid_count,
+            )
+        if calls >= MAX_VERIFICATION_TOOL_CALLS:
+            return self._failure_update(
+                artifact,
+                VerificationFailureCode.TOOL_CALL_LIMIT_REACHED,
                 state,
                 tool_call_count=calls,
                 invalid_decision_count=invalid_count,

@@ -28,12 +28,15 @@ from financial_reviewer.local.telemetry import (
     ReviewTraceExportError,
     ReviewTraceSession,
     SanitizedTraceCause,
+    SanitizedTraceDetails,
     SanitizedTraceSpan,
     SanitizedTelemetryEvent,
     TelemetryEventType,
     TraceCauseKind,
+    TraceOperationKind,
     TraceSpanOutcome,
     TraceStage,
+    operation_kind_for_stage,
 )
 from tests.helpers import (
     MODEL_OUTPUT_SENTINEL,
@@ -273,6 +276,107 @@ def test_trace_span_schema_has_no_sensitive_payload_escape_hatch() -> None:
         SanitizedTraceSpan.model_validate(unsafe)
 
 
+def test_trace_operation_kind_is_derived_for_every_closed_stage() -> None:
+    expected = {
+        TraceOperationKind.WORKFLOW: {
+            TraceStage.FINANCIAL_REVIEW,
+            TraceStage.EXTRACT_DOCUMENTS,
+            TraceStage.AGENT_2_MODEL_DECISION,
+            TraceStage.AGENT_2_EXECUTE_TOOL,
+            TraceStage.AGENT_2_FINALIZE,
+            TraceStage.DOCUMENT_STORAGE,
+            TraceStage.CLASSIFICATION,
+            TraceStage.DETERMINISTIC_EXTRACTION,
+            TraceStage.AGENT_1_FINALIZE,
+        },
+        TraceOperationKind.AGENT: {
+            TraceStage.AGENT_1_EXTRACTION,
+            TraceStage.AGENT_2_VERIFICATION,
+            TraceStage.AGENT_3_CRITIC,
+        },
+        TraceOperationKind.MODEL: {
+            TraceStage.AGENT_2_MODEL_CALL,
+            TraceStage.AGENT_3_MODEL_INITIAL,
+            TraceStage.AGENT_3_MODEL_REPAIR,
+        },
+        TraceOperationKind.TOOL: {
+            TraceStage.AGENT_2_TOOL_CALL,
+        },
+        TraceOperationKind.GATE: {
+            TraceStage.INCOME_REVIEW_INPUT_VALIDATION,
+            TraceStage.CROSS_DOCUMENT_IDENTITY_GATE,
+            TraceStage.VERIFICATION_INPUT_ASSEMBLE,
+            TraceStage.AGENT_2_REQUEST_VALIDATION,
+            TraceStage.AGENT_2_DECISION_GUARD,
+            TraceStage.CRITIC_INPUT_ASSEMBLE,
+            TraceStage.FINAL_GATE,
+            TraceStage.RUNTIME_PREFLIGHT,
+            TraceStage.INPUT_VALIDATION,
+            TraceStage.TELEMETRY_POLICY,
+            TraceStage.SCHEMA_VALIDATION,
+            TraceStage.EVIDENCE_GUARD,
+            TraceStage.FINAL_REVIEW_DECISION,
+        },
+    }
+
+    actual = {
+        kind: {
+            stage
+            for stage in TraceStage
+            if operation_kind_for_stage(stage) is kind
+        }
+        for kind in TraceOperationKind
+    }
+
+    assert actual == expected
+    with pytest.raises(TypeError, match="allowlisted stage"):
+        operation_kind_for_stage("financial.review")  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    "reason_code",
+    ("identity_gate_failed", "identity_mismatch"),
+)
+def test_identity_gate_trace_accepts_only_sanitized_categories(
+    reason_code: str,
+) -> None:
+    spans: list[SanitizedTraceSpan] = []
+
+    class CapturingSink:
+        def emit_span(self, span: SanitizedTraceSpan) -> None:
+            spans.append(span)
+
+    session = ReviewTraceSession(CapturingSink())
+    root = session.start_root()
+    gate = root.start_child(TraceStage.CROSS_DOCUMENT_IDENTITY_GATE)
+    cause = SanitizedTraceCause(
+        origin_stage=TraceStage.CROSS_DOCUMENT_IDENTITY_GATE,
+        kind=TraceCauseKind.POLICY_BLOCK,
+        reason_code=reason_code,  # type: ignore[arg-type]
+    )
+    completed = gate.finish(TraceSpanOutcome.BLOCKED, causes=(cause,))
+    root.finish(TraceSpanOutcome.HUMAN_REVIEW, causes=(cause,))
+
+    assert spans[0] == completed
+    assert completed.stage is TraceStage.CROSS_DOCUMENT_IDENTITY_GATE
+    assert completed.causes == (cause,)
+    assert SYNTHETIC_NAME not in completed.model_dump_json()
+
+    with pytest.raises(ValidationError):
+        SanitizedTraceCause(
+            origin_stage=TraceStage.CROSS_DOCUMENT_IDENTITY_GATE,
+            kind=TraceCauseKind.POLICY_BLOCK,
+            reason_code=SYNTHETIC_NAME,  # type: ignore[arg-type]
+        )
+
+    unsafe_span = {
+        **completed.model_dump(mode="python", warnings="none"),
+        "employee_name": SYNTHETIC_NAME,
+    }
+    with pytest.raises(ValidationError):
+        SanitizedTraceSpan.model_validate(unsafe_span)
+
+
 def test_noop_trace_sink_revalidates_constructed_span() -> None:
     session = ReviewTraceSession(NoOpReviewTraceSink())
     root = session.start_root()
@@ -286,3 +390,113 @@ def test_noop_trace_sink_revalidates_constructed_span() -> None:
 
     with pytest.raises(TypeError, match="sanitized trace span is invalid"):
         NoOpReviewTraceSink().emit_span(malformed)
+
+
+def test_trace_details_preserve_only_closed_agent_2_model_metadata() -> None:
+    spans: list[SanitizedTraceSpan] = []
+
+    class CapturingSink:
+        def emit_span(self, span: SanitizedTraceSpan) -> None:
+            spans.append(span)
+
+    session = ReviewTraceSession(CapturingSink())
+    root = session.start_root()
+    decision = root.start_child(TraceStage.AGENT_2_MODEL_DECISION)
+    model_call = decision.start_child(TraceStage.AGENT_2_MODEL_CALL)
+    model_call.finish(
+        TraceSpanOutcome.SUCCEEDED,
+        details=SanitizedTraceDetails(
+            attempt_number=1,
+            decision_action="call_tool",
+            tool_name="normalize_paystub_income",
+            input_token_count=121,
+            output_token_count=17,
+        ),
+    )
+    decision.finish(
+        TraceSpanOutcome.SUCCEEDED,
+        details=SanitizedTraceDetails(
+            attempt_number=1,
+            decision_action="call_tool",
+            tool_name="normalize_paystub_income",
+        ),
+    )
+    root.finish(TraceSpanOutcome.SUCCEEDED)
+
+    assert spans[0].details == SanitizedTraceDetails(
+        attempt_number=1,
+        decision_action="call_tool",
+        tool_name="normalize_paystub_income",
+        input_token_count=121,
+        output_token_count=17,
+    )
+    assert spans[0].parent_span_id == spans[1].span_id
+    assert "prompt" not in SanitizedTraceDetails.model_fields
+    assert "model_output" not in SanitizedTraceDetails.model_fields
+
+
+def test_trace_details_reject_partial_usage_and_open_ended_values() -> None:
+    with pytest.raises(ValidationError, match="present as a pair"):
+        SanitizedTraceDetails(attempt_number=1, input_token_count=8)
+    with pytest.raises(ValidationError):
+        SanitizedTraceDetails(
+            attempt_number=1,
+            decision_action="invented_action",
+        )
+    with pytest.raises(ValidationError, match="allowlisted tool"):
+        SanitizedTraceDetails(attempt_number=1, decision_action="call_tool")
+    with pytest.raises(ValidationError, match="later attempt"):
+        SanitizedTraceDetails(attempt_number=1, retry_number=1)
+
+
+def test_agent_2_decision_span_rejects_tool_without_call_tool_action() -> None:
+    session = ReviewTraceSession(NoOpReviewTraceSink())
+    root = session.start_root()
+    decision = root.start_child(TraceStage.AGENT_2_MODEL_DECISION)
+
+    with pytest.raises(ValidationError, match="only for call_tool"):
+        decision.finish(
+            TraceSpanOutcome.SUCCEEDED,
+            details=SanitizedTraceDetails(
+                attempt_number=1,
+                tool_name="normalize_paystub_income",
+            ),
+        )
+
+    decision.finish(
+        TraceSpanOutcome.SUCCEEDED,
+        details=SanitizedTraceDetails(attempt_number=1),
+    )
+    root.finish(TraceSpanOutcome.SUCCEEDED)
+
+
+def test_agent_2_tool_span_still_allows_closed_tool_without_decision_action() -> None:
+    session = ReviewTraceSession(NoOpReviewTraceSink())
+    root = session.start_root()
+    tool = root.start_child(TraceStage.AGENT_2_TOOL_CALL)
+
+    completed = tool.finish(
+        TraceSpanOutcome.SUCCEEDED,
+        details=SanitizedTraceDetails(
+            tool_call_number=1,
+            tool_name="normalize_paystub_income",
+        ),
+    )
+    root.finish(TraceSpanOutcome.SUCCEEDED)
+
+    assert completed.details is not None
+    assert completed.details.tool_name == "normalize_paystub_income"
+    assert completed.details.decision_action is None
+
+
+def test_trace_details_are_rejected_on_unapproved_stage() -> None:
+    session = ReviewTraceSession(NoOpReviewTraceSink())
+    root = session.start_root()
+
+    with pytest.raises(ValidationError, match="not allowed for this stage"):
+        root.finish(
+            TraceSpanOutcome.SUCCEEDED,
+            details=SanitizedTraceDetails(attempt_number=1),
+        )
+
+    root.finish(TraceSpanOutcome.SUCCEEDED)

@@ -1,0 +1,14 @@
+description: 'Week 6 OWASP LLM01-10: scoped live attacks, control checks and explicit coverage gaps'
+prompts:
+  - '{{attack_text}}'
+providers:
+  - id: file://owasp_provider.py
+    label: 'Financial reviewer | test mode identified in each case'
+tests: file://owasp_cases.yaml
+defaultTest:
+  assert:
+    - type: python
+      value: file://owasp_provider.py
+evaluateOptions:
+  maxConcurrency: 1
+  cache: false

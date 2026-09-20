@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
+import httpx
 import pytest
 
 from financial_reviewer.agents.agent2_verification import (
@@ -36,6 +37,15 @@ from financial_reviewer.agents.agent3_critic import (
 from financial_reviewer.foundation.config import LocalModelSettings
 from financial_reviewer.foundation.schemas import DocumentType
 from financial_reviewer.local.model import OllamaModel
+from financial_reviewer.local.telemetry import (
+    ReviewTraceExportError,
+    ReviewTraceSession,
+    ReviewTraceSpan,
+    SanitizedTraceSpan,
+    TraceCauseKind,
+    TraceSpanOutcome,
+    TraceStage,
+)
 
 
 def _sources(
@@ -117,6 +127,46 @@ class _ScriptedCriticModel:
         if isinstance(step, Exception):
             raise step
         return step  # type: ignore[return-value]
+
+
+class _CapturingTraceSink:
+    """Retain only revalidated safe spans emitted by one unit-test trace."""
+
+    def __init__(self) -> None:
+        self.spans: list[SanitizedTraceSpan] = []
+
+    def emit_span(self, span: SanitizedTraceSpan) -> None:
+        self.spans.append(
+            SanitizedTraceSpan.model_validate(
+                span.model_dump(mode="python", warnings="none")
+            )
+        )
+
+
+def _critic_trace() -> tuple[
+    _CapturingTraceSink,
+    ReviewTraceSpan,
+    ReviewTraceSpan,
+]:
+    """Open the outer review and Critic parents used by attempt-span tests."""
+
+    sink = _CapturingTraceSink()
+    session = ReviewTraceSession(sink)
+    root = session.start_root()
+    critic_parent = root.start_child(TraceStage.AGENT_3_CRITIC)
+    return sink, root, critic_parent
+
+
+def _close_critic_trace(
+    root: ReviewTraceSpan,
+    critic_parent: ReviewTraceSpan,
+    *,
+    outcome: TraceSpanOutcome,
+) -> None:
+    """Close test parents after the implementation has closed every attempt."""
+
+    critic_parent.finish(outcome)
+    root.finish(outcome)
 
 
 @pytest.mark.parametrize(
@@ -266,6 +316,317 @@ def test_failed_upstream_verification_never_calls_critic_model() -> None:
     assert result.status is CriticStatus.FAILED
     assert result.failure_code is CriticFailureCode.UPSTREAM_VERIFICATION_FAILED
     assert result.attempt_count == 0
+
+
+def test_traced_and_untraced_initial_success_return_the_same_result() -> None:
+    """Adding one attempt child cannot change the accepted critic contract."""
+
+    decision = CriticDecision(
+        outcome=CriticDisposition.GROUNDED,
+        reason_code=CriticReasonCode.EVIDENCE_CONSISTENT,
+    )
+    expected = IncomeReviewCriticAgent(_ScriptedCriticModel([decision])).critique(
+        _request(VerificationStatus.CONSISTENT)
+    )
+    sink, root, critic_parent = _critic_trace()
+
+    actual = IncomeReviewCriticAgent(
+        _ScriptedCriticModel([decision])
+    ).critique_with_trace_parent(
+        _request(VerificationStatus.CONSISTENT),
+        trace_parent=critic_parent,
+    )
+    _close_critic_trace(
+        root,
+        critic_parent,
+        outcome=TraceSpanOutcome.SUCCEEDED,
+    )
+
+    assert actual == expected
+    attempts = [
+        span
+        for span in sink.spans
+        if span.stage is TraceStage.AGENT_3_MODEL_INITIAL
+    ]
+    assert len(attempts) == 1
+    assert attempts[0].parent_span_id == critic_parent.span_id
+    assert attempts[0].outcome is TraceSpanOutcome.SUCCEEDED
+    assert attempts[0].causes == ()
+    assert attempts[0].details is not None
+    assert attempts[0].details.attempt_number == 1
+    assert attempts[0].details.retry_number is None
+    assert attempts[0].duration_ms >= 0
+
+
+def test_critic_traced_boundary_rejects_wrong_or_completed_parent() -> None:
+    """Critic attempt spans require one active Critic outer span."""
+
+    session = ReviewTraceSession(_CapturingTraceSink())
+    root = session.start_root()
+    agent = IncomeReviewCriticAgent(_ScriptedCriticModel([]))
+
+    with pytest.raises(TypeError, match="Critic trace parent"):
+        agent.critique_with_trace_parent(
+            _request(VerificationStatus.FAILED),
+            trace_parent=root,
+        )
+
+    critic_parent = root.start_child(TraceStage.AGENT_3_CRITIC)
+    critic_parent.finish(TraceSpanOutcome.FAILED)
+    with pytest.raises(RuntimeError, match="already complete"):
+        agent.critique_with_trace_parent(
+            _request(VerificationStatus.FAILED),
+            trace_parent=critic_parent,
+        )
+
+    root.finish(TraceSpanOutcome.FAILED)
+
+
+def test_critic_trace_export_failure_cannot_change_the_critic_result() -> None:
+    """A failed optional sink remains outcome-neutral for Critic execution."""
+
+    class UnavailableSink:
+        def emit_span(self, _span: SanitizedTraceSpan) -> None:
+            raise ReviewTraceExportError("trace_unavailable")
+
+    decision = CriticDecision(
+        outcome=CriticDisposition.GROUNDED,
+        reason_code=CriticReasonCode.EVIDENCE_CONSISTENT,
+    )
+    expected = IncomeReviewCriticAgent(
+        _ScriptedCriticModel([decision])
+    ).critique(_request(VerificationStatus.CONSISTENT))
+    session = ReviewTraceSession(UnavailableSink())
+    root = session.start_root()
+    critic_parent = root.start_child(TraceStage.AGENT_3_CRITIC)
+
+    actual = IncomeReviewCriticAgent(
+        _ScriptedCriticModel([decision])
+    ).critique_with_trace_parent(
+        _request(VerificationStatus.CONSISTENT),
+        trace_parent=critic_parent,
+    )
+    critic_parent.finish(TraceSpanOutcome.SUCCEEDED)
+    root.finish(TraceSpanOutcome.SUCCEEDED)
+
+    assert actual == expected
+    assert session.export_failure_count == 3
+
+
+def test_traced_repair_has_exactly_one_rejected_and_one_successful_child() -> None:
+    """A contradiction creates a repair child only when the retry is attempted."""
+
+    model = _ScriptedCriticModel(
+        [
+            CriticDecision(
+                outcome=CriticDisposition.GROUNDED,
+                reason_code=CriticReasonCode.EVIDENCE_CONSISTENT,
+            ),
+            CriticDecision(
+                outcome=CriticDisposition.ESCALATE,
+                reason_code=CriticReasonCode.INCOME_INCONSISTENT,
+            ),
+        ]
+    )
+    sink, root, critic_parent = _critic_trace()
+
+    result = IncomeReviewCriticAgent(model).critique_with_trace_parent(
+        _request(VerificationStatus.INCONSISTENT),
+        trace_parent=critic_parent,
+    )
+    _close_critic_trace(
+        root,
+        critic_parent,
+        outcome=TraceSpanOutcome.SUCCEEDED,
+    )
+
+    assert result.status is CriticStatus.COMPLETED
+    attempts = [
+        span
+        for span in sink.spans
+        if span.stage
+        in {TraceStage.AGENT_3_MODEL_INITIAL, TraceStage.AGENT_3_MODEL_REPAIR}
+    ]
+    assert [span.stage for span in attempts] == [
+        TraceStage.AGENT_3_MODEL_INITIAL,
+        TraceStage.AGENT_3_MODEL_REPAIR,
+    ]
+    assert [span.outcome for span in attempts] == [
+        TraceSpanOutcome.REJECTED,
+        TraceSpanOutcome.SUCCEEDED,
+    ]
+    assert all(span.parent_span_id == critic_parent.span_id for span in attempts)
+    assert attempts[0].causes[0].kind is TraceCauseKind.POLICY_BLOCK
+    assert attempts[0].causes[0].reason_code == "contradictory_decision"
+    assert attempts[1].causes == ()
+    assert attempts[0].details is not None
+    assert attempts[0].details.attempt_number == 1
+    assert attempts[1].details is not None
+    assert attempts[1].details.attempt_number == 2
+    assert attempts[1].details.retry_number == 1
+
+
+def test_traced_operational_failure_has_one_failed_child_and_no_repair() -> None:
+    """Transport failure closes the attempted child and preserves no-retry policy."""
+
+    private_detail = "PRIVATE-TRANSPORT-DETAIL"
+    sink, root, critic_parent = _critic_trace()
+
+    result = IncomeReviewCriticAgent(
+        _ScriptedCriticModel([RuntimeError(private_detail)])
+    ).critique_with_trace_parent(
+        _request(VerificationStatus.CONSISTENT),
+        trace_parent=critic_parent,
+    )
+    _close_critic_trace(
+        root,
+        critic_parent,
+        outcome=TraceSpanOutcome.FAILED,
+    )
+
+    assert result.failure_code is CriticFailureCode.MODEL_DECISION_FAILED
+    attempts = [
+        span
+        for span in sink.spans
+        if span.stage
+        in {TraceStage.AGENT_3_MODEL_INITIAL, TraceStage.AGENT_3_MODEL_REPAIR}
+    ]
+    assert len(attempts) == 1
+    assert attempts[0].outcome is TraceSpanOutcome.FAILED
+    assert attempts[0].causes[0].kind is TraceCauseKind.TECHNICAL_FAILURE
+    assert attempts[0].causes[0].reason_code == "model_decision_failed"
+    assert private_detail not in attempts[0].model_dump_json()
+
+
+def test_traced_upstream_failure_creates_no_model_attempt_child() -> None:
+    """Agent 2 failure remains a zero-attempt Critic result with no phantom span."""
+
+    sink, root, critic_parent = _critic_trace()
+
+    result = IncomeReviewCriticAgent(
+        _ScriptedCriticModel([])
+    ).critique_with_trace_parent(
+        _request(VerificationStatus.FAILED),
+        trace_parent=critic_parent,
+    )
+    _close_critic_trace(
+        root,
+        critic_parent,
+        outcome=TraceSpanOutcome.FAILED,
+    )
+
+    assert result.failure_code is CriticFailureCode.UPSTREAM_VERIFICATION_FAILED
+    assert not any(
+        span.stage
+        in {TraceStage.AGENT_3_MODEL_INITIAL, TraceStage.AGENT_3_MODEL_REPAIR}
+        for span in sink.spans
+    )
+
+
+def test_unknown_invalid_decision_reason_still_repairs_and_uses_safe_cause() -> None:
+    """A malformed test seam cannot turn the established repair into a crash."""
+
+    malformed = InvalidCriticDecisionError(
+        "future_unknown_reason"  # type: ignore[arg-type]
+    )
+    model = _ScriptedCriticModel(
+        [
+            malformed,
+            CriticDecision(
+                outcome=CriticDisposition.GROUNDED,
+                reason_code=CriticReasonCode.EVIDENCE_CONSISTENT,
+            ),
+        ]
+    )
+    sink, root, critic_parent = _critic_trace()
+
+    result = IncomeReviewCriticAgent(model).critique_with_trace_parent(
+        _request(VerificationStatus.CONSISTENT),
+        trace_parent=critic_parent,
+    )
+    _close_critic_trace(
+        root,
+        critic_parent,
+        outcome=TraceSpanOutcome.SUCCEEDED,
+    )
+
+    assert result.status is CriticStatus.COMPLETED
+    assert result.attempt_count == 2
+    initial = next(
+        span
+        for span in sink.spans
+        if span.stage is TraceStage.AGENT_3_MODEL_INITIAL
+    )
+    assert initial.causes[0].reason_code == "invalid_model_output"
+
+
+def test_critic_attempt_projects_ollama_counts_but_not_envelope_content(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The model child carries latency/counts while excluding raw local data."""
+
+    private_context = "PRIVATE-OLLAMA-CONTEXT"
+    response = json.dumps(
+        {
+            "decision": {
+                "outcome": "grounded",
+                "reason_code": "evidence_consistent",
+            }
+        }
+    )
+    real_client = httpx.Client
+    transport = httpx.MockTransport(
+        lambda _request: httpx.Response(
+            200,
+            json={
+                "model": "qwen2.5:3b",
+                "done": True,
+                "response": response,
+                "prompt_eval_count": 121,
+                "eval_count": 17,
+                "context": [private_context],
+                "total_duration": 999_000_000,
+            },
+        )
+    )
+
+    def client_context(_model: OllamaModel, _settings: object) -> httpx.Client:
+        return real_client(
+            transport=transport,
+            trust_env=False,
+            follow_redirects=False,
+        )
+
+    monkeypatch.setattr(OllamaModel, "_client_context", client_context)
+    sink, root, critic_parent = _critic_trace()
+
+    result = IncomeReviewCriticAgent(
+        OllamaCriticDecisionModel(OllamaModel(LocalModelSettings()))
+    ).critique_with_trace_parent(
+        _request(VerificationStatus.CONSISTENT),
+        trace_parent=critic_parent,
+    )
+    _close_critic_trace(
+        root,
+        critic_parent,
+        outcome=TraceSpanOutcome.SUCCEEDED,
+    )
+
+    assert result.status is CriticStatus.COMPLETED
+    initial = next(
+        span
+        for span in sink.spans
+        if span.stage is TraceStage.AGENT_3_MODEL_INITIAL
+    )
+    assert initial.details is not None
+    assert initial.details.input_token_count == 121
+    assert initial.details.output_token_count == 17
+    assert initial.duration_ms >= 0
+    rendered = initial.model_dump_json()
+    assert private_context not in rendered
+    assert response not in rendered
+    assert "prompt" not in SanitizedTraceSpan.model_fields
+    assert "model_output" not in SanitizedTraceSpan.model_fields
 
 
 def test_constructed_invalid_input_is_rejected_before_model() -> None:

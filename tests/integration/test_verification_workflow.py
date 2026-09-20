@@ -37,9 +37,13 @@ from financial_reviewer.agents.agent3_critic import (
     OllamaCriticDecisionModel,
 )
 from financial_reviewer.foundation.handoffs import (
+    CrossDocumentIdentityGate,
     CriticHandoffError,
     CriticHandoffFailureCode,
     CriticInputAssembler,
+    IdentityGateResult,
+    IdentityGateStatus,
+    IdentityMismatchDimension,
     VerificationHandoffFailureCode,
 )
 from financial_reviewer.foundation.intake import DocumentSubmission
@@ -50,6 +54,7 @@ from financial_reviewer.foundation.schemas import (
 )
 from financial_reviewer.local.telemetry import (
     SanitizedTraceSpan,
+    TraceCauseKind,
     TraceSpanOutcome,
     TraceStage,
 )
@@ -196,13 +201,13 @@ def _install_compatible_critic_decisions(
     return contexts
 
 
-def test_consistent_grounded_bundle_releases_review_result_without_network(
+def test_consistent_grounded_bundle_with_langsmith_key_stays_local(
     tmp_path: Path,
     synthetic_pay_stub_text: str,
     synthetic_w2_text: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The exact deterministic policy releases only the consistent review result."""
+    """An inert LangSmith key cannot alter the local three-agent review path."""
 
     network_calls = 0
 
@@ -211,6 +216,7 @@ def test_consistent_grounded_bundle_releases_review_result_without_network(
         network_calls += 1
         raise AssertionError("network access is forbidden in the gated integration test")
 
+    monkeypatch.setenv("LANGSMITH_API_KEY", "lsv2_pt_test-only-not-a-secret")
     monkeypatch.setattr(socket.socket, "connect", forbidden_connect)
     contexts = _install_happy_decisions(monkeypatch)
     critic_contexts = _install_compatible_critic_decisions(monkeypatch)
@@ -234,10 +240,12 @@ def test_consistent_grounded_bundle_releases_review_result_without_network(
     assert outcome.critic_attempt_count == 1
     assert outcome.critic_repair_count == 0
     assert outcome.failure_code is None
+    assert outcome.identity_mismatch_dimension is None
     assert set(outcome.document_types) == {DocumentType.PAY_STUB, DocumentType.TAX_FORM}
     assert len(contexts) == 4
     assert set(orchestrator.workflow_node_names) == {
         "extract_documents",
+        "cross_document_identity_gate",
         "verification_input_assemble",
         "verification",
         "critic_input_assemble",
@@ -272,7 +280,7 @@ def test_complete_income_review_has_one_private_parent_child_trace(
     synthetic_w2_text: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Both documents and all six outer nodes share exactly one trace ID."""
+    """Both documents and all seven outer nodes share exactly one trace ID."""
 
     _install_happy_decisions(monkeypatch)
     _install_compatible_critic_decisions(monkeypatch)
@@ -285,7 +293,7 @@ def test_complete_income_review_has_one_private_parent_child_trace(
     outcome = orchestrator.review(_bundle(synthetic_pay_stub_text, synthetic_w2_text))
 
     assert outcome.status is WorkflowStatus.RELEASED
-    assert len(trace_sink.spans) == 30
+    assert len(trace_sink.spans) == 52
     assert len({span.trace_id for span in trace_sink.spans}) == 1
     roots = [span for span in trace_sink.spans if span.parent_span_id is None]
     assert len(roots) == 1
@@ -300,10 +308,19 @@ def test_complete_income_review_has_one_private_parent_child_trace(
     stage_counts = Counter(span.stage for span in trace_sink.spans)
     assert stage_counts[TraceStage.INCOME_REVIEW_INPUT_VALIDATION] == 1
     assert stage_counts[TraceStage.EXTRACT_DOCUMENTS] == 1
+    assert stage_counts[TraceStage.CROSS_DOCUMENT_IDENTITY_GATE] == 1
     assert stage_counts[TraceStage.VERIFICATION_INPUT_ASSEMBLE] == 1
     assert stage_counts[TraceStage.AGENT_2_VERIFICATION] == 1
+    assert stage_counts[TraceStage.AGENT_2_REQUEST_VALIDATION] == 1
+    assert stage_counts[TraceStage.AGENT_2_MODEL_DECISION] == 4
+    assert stage_counts[TraceStage.AGENT_2_MODEL_CALL] == 4
+    assert stage_counts[TraceStage.AGENT_2_DECISION_GUARD] == 4
+    assert stage_counts[TraceStage.AGENT_2_EXECUTE_TOOL] == 3
+    assert stage_counts[TraceStage.AGENT_2_TOOL_CALL] == 3
+    assert stage_counts[TraceStage.AGENT_2_FINALIZE] == 1
     assert stage_counts[TraceStage.CRITIC_INPUT_ASSEMBLE] == 1
     assert stage_counts[TraceStage.AGENT_3_CRITIC] == 1
+    assert stage_counts[TraceStage.AGENT_3_MODEL_INITIAL] == 1
     assert stage_counts[TraceStage.FINAL_GATE] == 1
     assert stage_counts[TraceStage.AGENT_1_EXTRACTION] == 2
     extract_span = next(
@@ -317,6 +334,54 @@ def test_complete_income_review_has_one_private_parent_child_trace(
         for span in trace_sink.spans
         if span.stage is TraceStage.AGENT_1_EXTRACTION
     )
+    agent_2_span = next(
+        span
+        for span in trace_sink.spans
+        if span.stage is TraceStage.AGENT_2_VERIFICATION
+    )
+    assert all(
+        span.parent_span_id == agent_2_span.span_id
+        for span in trace_sink.spans
+        if span.stage
+        in {
+            TraceStage.AGENT_2_REQUEST_VALIDATION,
+            TraceStage.AGENT_2_MODEL_DECISION,
+            TraceStage.AGENT_2_DECISION_GUARD,
+            TraceStage.AGENT_2_EXECUTE_TOOL,
+            TraceStage.AGENT_2_FINALIZE,
+        }
+    )
+    model_decision_ids = {
+        span.span_id
+        for span in trace_sink.spans
+        if span.stage is TraceStage.AGENT_2_MODEL_DECISION
+    }
+    assert all(
+        span.parent_span_id in model_decision_ids
+        for span in trace_sink.spans
+        if span.stage is TraceStage.AGENT_2_MODEL_CALL
+    )
+    execute_tool_ids = {
+        span.span_id
+        for span in trace_sink.spans
+        if span.stage is TraceStage.AGENT_2_EXECUTE_TOOL
+    }
+    assert all(
+        span.parent_span_id in execute_tool_ids
+        for span in trace_sink.spans
+        if span.stage is TraceStage.AGENT_2_TOOL_CALL
+    )
+    critic_span = next(
+        span
+        for span in trace_sink.spans
+        if span.stage is TraceStage.AGENT_3_CRITIC
+    )
+    critic_model_span = next(
+        span
+        for span in trace_sink.spans
+        if span.stage is TraceStage.AGENT_3_MODEL_INITIAL
+    )
+    assert critic_model_span.parent_span_id == critic_span.span_id
     rendered = "".join(span.model_dump_json() for span in trace_sink.spans)
     rendered += outcome.model_dump_json()
     for forbidden in (
@@ -330,6 +395,102 @@ def test_complete_income_review_has_one_private_parent_child_trace(
     ):
         assert forbidden not in rendered
     assert root.trace_id not in outcome.model_dump_json()
+
+
+def test_identity_mismatch_stops_before_agent2_and_critic(
+    tmp_path: Path,
+    synthetic_pay_stub_text: str,
+    synthetic_w2_text: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A categorical identity conflict blocks every downstream model and tool."""
+
+    mismatched_w2 = synthetic_w2_text.replace(
+        "Employee Name: SYNTHETIC PERSON ALPHA",
+        "Employee Name: SYNTHETIC PERSON BETA",
+    )
+    assert mismatched_w2 != synthetic_w2_text
+    agent2_contexts = _install_happy_decisions(monkeypatch)
+    critic_contexts = _install_compatible_critic_decisions(monkeypatch)
+    trace_sink = _CapturingTraceSink()
+    runtime = tmp_path / "identity_mismatch"
+    orchestrator = IncomeReviewOrchestrator.local(runtime, trace_sink=trace_sink)
+
+    outcome = orchestrator.review(_bundle(synthetic_pay_stub_text, mismatched_w2))
+
+    assert outcome.status is WorkflowStatus.HUMAN_REVIEW
+    assert outcome.release_allowed is False
+    assert outcome.final_reason_code is IncomeReviewReasonCode.IDENTITY_MISMATCH
+    assert outcome.failure_code is IncomeReviewFailureCode.IDENTITY_GATE_FAILED
+    assert outcome.identity_mismatch_dimension is IdentityMismatchDimension.EMPLOYEE
+    assert outcome.verification_status is None
+    assert outcome.critic_status is None
+    assert outcome.tool_call_count == 0
+    assert outcome.invalid_decision_count == 0
+    assert outcome.critic_attempt_count == 0
+    assert outcome.critic_repair_count == 0
+    assert agent2_contexts == []
+    assert critic_contexts == []
+
+    root = next(span for span in trace_sink.spans if span.parent_span_id is None)
+    graph_stages = {
+        TraceStage.EXTRACT_DOCUMENTS,
+        TraceStage.CROSS_DOCUMENT_IDENTITY_GATE,
+        TraceStage.VERIFICATION_INPUT_ASSEMBLE,
+        TraceStage.AGENT_2_VERIFICATION,
+        TraceStage.CRITIC_INPUT_ASSEMBLE,
+        TraceStage.AGENT_3_CRITIC,
+        TraceStage.FINAL_GATE,
+    }
+    outer_path = [
+        span.stage
+        for span in sorted(
+            (
+                span
+                for span in trace_sink.spans
+                if span.parent_span_id == root.span_id and span.stage in graph_stages
+            ),
+            key=lambda span: (span.started_at, span.span_id),
+        )
+    ]
+    assert outer_path == [
+        TraceStage.EXTRACT_DOCUMENTS,
+        TraceStage.CROSS_DOCUMENT_IDENTITY_GATE,
+        TraceStage.FINAL_GATE,
+    ]
+    assert not any(
+        span.stage
+        in {
+            TraceStage.AGENT_2_VERIFICATION,
+            TraceStage.AGENT_2_MODEL_CALL,
+            TraceStage.AGENT_2_TOOL_CALL,
+            TraceStage.AGENT_3_CRITIC,
+            TraceStage.AGENT_3_MODEL_INITIAL,
+            TraceStage.AGENT_3_MODEL_REPAIR,
+        }
+        for span in trace_sink.spans
+    )
+    identity_span = next(
+        span
+        for span in trace_sink.spans
+        if span.stage is TraceStage.CROSS_DOCUMENT_IDENTITY_GATE
+    )
+    assert identity_span.outcome is TraceSpanOutcome.BLOCKED
+    assert identity_span.causes[0].kind is TraceCauseKind.POLICY_BLOCK
+    assert identity_span.causes[0].reason_code == "identity_mismatch"
+    assert root.outcome is TraceSpanOutcome.HUMAN_REVIEW
+
+    rendered = "".join(span.model_dump_json() for span in trace_sink.spans)
+    rendered += outcome.model_dump_json()
+    rendered += (runtime / "audit" / "events.jsonl").read_text(encoding="utf-8")
+    for forbidden in (
+        synthetic_pay_stub_text,
+        mismatched_w2,
+        "SYNTHETIC PERSON ALPHA",
+        "SYNTHETIC PERSON BETA",
+        "00-0000001",
+    ):
+        assert forbidden not in rendered
 
 
 def test_invalid_bundle_trace_stops_before_agents(
@@ -539,7 +700,7 @@ def test_agent2_tool_call_ceiling_fails_before_critic(
 
     outcome = orchestrator.review(_bundle(synthetic_pay_stub_text, synthetic_w2_text))
 
-    assert model_calls == MAX_VERIFICATION_MODEL_DECISIONS
+    assert model_calls == MAX_VERIFICATION_TOOL_CALLS
     assert critic_contexts == []
     assert outcome.status is WorkflowStatus.HUMAN_REVIEW
     assert outcome.release_allowed is False
@@ -589,6 +750,7 @@ def test_failed_extraction_prevents_verification_agent_call(
     )
     assert outcome.final_reason_code is IncomeReviewReasonCode.PROCESSING_FAILURE
     assert outcome.failure_code is IncomeReviewFailureCode.EXTRACTION_FAILED
+    assert outcome.document_types == ()
     assert outcome.upstream_failure_codes == (FailureCode.UNSUPPORTED_REQUIRED_FIELD,)
 
 
@@ -768,6 +930,8 @@ def test_insufficient_evidence_routes_to_domain_human_review(
     def insufficient(
         _agent: IncomeVerificationAgent,
         _request: object,
+        *,
+        trace_parent: object,
     ) -> IncomeVerificationResult:
         return IncomeVerificationResult(
             normalized_income=(),
@@ -781,7 +945,11 @@ def test_insufficient_evidence_routes_to_domain_human_review(
             invalid_decision_count=0,
         )
 
-    monkeypatch.setattr(IncomeVerificationAgent, "verify", insufficient)
+    monkeypatch.setattr(
+        IncomeVerificationAgent,
+        "verify_with_trace_parent",
+        insufficient,
+    )
     critic_contexts = _install_compatible_critic_decisions(monkeypatch)
     orchestrator = IncomeReviewOrchestrator.local(tmp_path / "insufficient_evidence")
 
@@ -1050,6 +1218,47 @@ def test_final_gate_rejects_mismatched_private_handoff_artifact(
     assert final_gate_span.causes[0].reason_code == "final_gate_failed"
 
 
+def test_final_gate_recomputes_identity_policy_before_release(
+    tmp_path: Path,
+    synthetic_pay_stub_text: str,
+    synthetic_w2_text: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A changed private gate result cannot be hidden by callback-safe state."""
+
+    _install_happy_decisions(monkeypatch)
+    _install_compatible_critic_decisions(monkeypatch)
+    original_evaluate = CrossDocumentIdentityGate.evaluate
+    evaluation_count = 0
+
+    def changing_identity_result(extractions: object) -> IdentityGateResult:
+        nonlocal evaluation_count
+        evaluation_count += 1
+        result = original_evaluate(extractions)  # type: ignore[arg-type]
+        if evaluation_count == 2:
+            return IdentityGateResult(
+                status=IdentityGateStatus.MISMATCHED,
+                mismatch_dimension=IdentityMismatchDimension.EMPLOYEE,
+            )
+        return result
+
+    monkeypatch.setattr(
+        CrossDocumentIdentityGate,
+        "evaluate",
+        changing_identity_result,
+    )
+    orchestrator = IncomeReviewOrchestrator.local(tmp_path / "identity_recheck")
+
+    outcome = orchestrator.review(_bundle(synthetic_pay_stub_text, synthetic_w2_text))
+
+    assert evaluation_count == 2
+    assert outcome.status is WorkflowStatus.HUMAN_REVIEW
+    assert outcome.release_allowed is False
+    assert outcome.final_reason_code is IncomeReviewReasonCode.PROCESSING_FAILURE
+    assert outcome.failure_code is IncomeReviewFailureCode.FINAL_GATE_FAILED
+    assert outcome.identity_mismatch_dimension is None
+
+
 def test_public_outcome_rejects_domain_reason_status_contradiction() -> None:
     """Closed output fields cannot describe mutually inconsistent findings."""
 
@@ -1067,6 +1276,33 @@ def test_public_outcome_rejects_domain_reason_status_contradiction() -> None:
         )
 
 
+def test_public_outcome_rejects_document_types_from_failed_extraction() -> None:
+    """Provisional classifications cannot become validated public results."""
+
+    with pytest.raises(ValueError, match="processing failure"):
+        IncomeReviewOutcome(
+            status=WorkflowStatus.HUMAN_REVIEW,
+            release_allowed=False,
+            final_reason_code=IncomeReviewReasonCode.PROCESSING_FAILURE,
+            document_types=(DocumentType.PAY_STUB, DocumentType.TAX_FORM),
+            failure_code=IncomeReviewFailureCode.EXTRACTION_FAILED,
+            upstream_failure_codes=(FailureCode.UNSUPPORTED_REQUIRED_FIELD,),
+        )
+
+
+def test_public_outcome_rejects_incomplete_identity_mismatch_lineage() -> None:
+    """A caller cannot fabricate an identity stop without its safe dimension."""
+
+    with pytest.raises(ValueError, match="identity-mismatch outcome"):
+        IncomeReviewOutcome(
+            status=WorkflowStatus.HUMAN_REVIEW,
+            release_allowed=False,
+            final_reason_code=IncomeReviewReasonCode.IDENTITY_MISMATCH,
+            document_types=(DocumentType.PAY_STUB, DocumentType.TAX_FORM),
+            failure_code=IncomeReviewFailureCode.IDENTITY_GATE_FAILED,
+        )
+
+
 def test_outer_graph_state_contains_only_callback_safe_control_fields() -> None:
     """Sensitive cross-agent objects remain absent from the LangGraph schema."""
 
@@ -1075,6 +1311,8 @@ def test_outer_graph_state_contains_only_callback_safe_control_fields() -> None:
         "run_token",
         "document_types",
         "extractions_ready",
+        "identity_gate_status",
+        "identity_mismatch_dimension",
         "verification_request_ready",
         "verification_result_ready",
         "ready_for_critic",
@@ -1109,6 +1347,9 @@ def test_outer_graph_state_contains_only_callback_safe_control_fields() -> None:
         "critic_result",
         "normalized_income",
         "provenance",
+        "employee_name",
+        "employer_name",
+        "employer_ein",
         "correlation_id",
         "document_id",
     }

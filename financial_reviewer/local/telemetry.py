@@ -6,10 +6,11 @@ Why this file exists:
     arbitrary graph data.
 
 What it owns:
-    Closed event and completed-span schemas, the flat ``TelemetrySink``
-    compatibility boundary, a vendor-neutral parent/child ``ReviewTraceSink``,
-    private trace-session/span handles, no-op implementations, and a
-    ``DisabledLangSmithTelemetrySink`` that refuses enablement.
+    Closed event, operation-kind, and completed-span schemas, the flat
+    ``TelemetrySink`` compatibility boundary, a vendor-neutral parent/child
+    ``ReviewTraceSink``, private trace-session/span handles, no-op
+    implementations, and a ``DisabledLangSmithTelemetrySink`` that refuses
+    enablement.
 
 What it excludes:
     There is no arbitrary ``metadata`` or ``payload`` field where document text,
@@ -25,6 +26,7 @@ import threading
 from datetime import datetime, timezone
 from enum import Enum
 from time import monotonic_ns
+from types import MappingProxyType
 from typing import Literal, Protocol, Self, runtime_checkable
 from uuid import uuid4
 
@@ -77,6 +79,8 @@ TelemetryReasonCode = Literal[
     "internal_failure",
     "invalid_bundle",
     "extraction_failed",
+    "identity_gate_failed",
+    "identity_mismatch",
     "handoff_failed",
     "verification_failed",
     "critic_handoff_failed",
@@ -99,6 +103,13 @@ TelemetryReasonCode = Literal[
     "income_inconsistent",
     "income_not_comparable",
     "insufficient_evidence",
+    "invalid_model_context",
+    "malformed_model_json",
+    "duplicate_model_json_key",
+    "model_schema_violation",
+    "contradictory_decision",
+    "invalid_tool_arguments",
+    "premature_completion",
 ]
 SafeDocumentType = Literal[
     "pay_stub",
@@ -109,6 +120,12 @@ SafeDocumentType = Literal[
     "unknown",
     "unsupported",
 ]
+SafeTraceDecisionAction = Literal["call_tool", "complete"]
+SafeTraceToolName = Literal[
+    "normalize_paystub_income",
+    "normalize_w2_income",
+    "compare_income_sources",
+]
 
 
 class TraceStage(str, Enum):
@@ -117,12 +134,38 @@ class TraceStage(str, Enum):
     FINANCIAL_REVIEW = "financial.review"
     INCOME_REVIEW_INPUT_VALIDATION = "financial.income_review.input_validation"
     EXTRACT_DOCUMENTS = "financial.income_review.extract_documents"
+    CROSS_DOCUMENT_IDENTITY_GATE = (
+        "financial.income_review.cross_document_identity_gate"
+    )
     VERIFICATION_INPUT_ASSEMBLE = (
         "financial.income_review.verification_input_assemble"
     )
     AGENT_2_VERIFICATION = "financial.income_review.agent.income_verification"
+    AGENT_2_REQUEST_VALIDATION = (
+        "financial.income_review.agent.income_verification.validate_request"
+    )
+    AGENT_2_MODEL_DECISION = (
+        "financial.income_review.agent.income_verification.model_decision"
+    )
+    AGENT_2_MODEL_CALL = (
+        "financial.income_review.agent.income_verification.model_call"
+    )
+    AGENT_2_DECISION_GUARD = (
+        "financial.income_review.agent.income_verification.decision_guard"
+    )
+    AGENT_2_EXECUTE_TOOL = (
+        "financial.income_review.agent.income_verification.execute_tool"
+    )
+    AGENT_2_TOOL_CALL = (
+        "financial.income_review.agent.income_verification.tool_call"
+    )
+    AGENT_2_FINALIZE = (
+        "financial.income_review.agent.income_verification.finalize"
+    )
     CRITIC_INPUT_ASSEMBLE = "financial.income_review.critic_input_assemble"
     AGENT_3_CRITIC = "financial.income_review.agent.critic"
+    AGENT_3_MODEL_INITIAL = "financial.income_review.agent.critic.model.initial"
+    AGENT_3_MODEL_REPAIR = "financial.income_review.agent.critic.model.repair"
     FINAL_GATE = "financial.income_review.final_gate"
     RUNTIME_PREFLIGHT = "runtime.preflight"
     INPUT_VALIDATION = "input.validation"
@@ -135,6 +178,62 @@ class TraceStage(str, Enum):
     EVIDENCE_GUARD = "agent.evidence_extraction.evidence_guard"
     AGENT_1_FINALIZE = "agent.evidence_extraction.finalize"
     FINAL_REVIEW_DECISION = "review.final_decision"
+
+
+class TraceOperationKind(str, Enum):
+    """Vendor-neutral semantic role of one allowlisted trace stage."""
+
+    WORKFLOW = "workflow"
+    AGENT = "agent"
+    MODEL = "model"
+    TOOL = "tool"
+    GATE = "gate"
+
+
+_TRACE_OPERATION_KIND_BY_STAGE = MappingProxyType(
+    {
+        TraceStage.FINANCIAL_REVIEW: TraceOperationKind.WORKFLOW,
+        TraceStage.INCOME_REVIEW_INPUT_VALIDATION: TraceOperationKind.GATE,
+        TraceStage.EXTRACT_DOCUMENTS: TraceOperationKind.WORKFLOW,
+        TraceStage.CROSS_DOCUMENT_IDENTITY_GATE: TraceOperationKind.GATE,
+        TraceStage.VERIFICATION_INPUT_ASSEMBLE: TraceOperationKind.GATE,
+        TraceStage.AGENT_2_VERIFICATION: TraceOperationKind.AGENT,
+        TraceStage.AGENT_2_REQUEST_VALIDATION: TraceOperationKind.GATE,
+        TraceStage.AGENT_2_MODEL_DECISION: TraceOperationKind.WORKFLOW,
+        TraceStage.AGENT_2_MODEL_CALL: TraceOperationKind.MODEL,
+        TraceStage.AGENT_2_DECISION_GUARD: TraceOperationKind.GATE,
+        TraceStage.AGENT_2_EXECUTE_TOOL: TraceOperationKind.WORKFLOW,
+        TraceStage.AGENT_2_TOOL_CALL: TraceOperationKind.TOOL,
+        TraceStage.AGENT_2_FINALIZE: TraceOperationKind.WORKFLOW,
+        TraceStage.CRITIC_INPUT_ASSEMBLE: TraceOperationKind.GATE,
+        TraceStage.AGENT_3_CRITIC: TraceOperationKind.AGENT,
+        TraceStage.AGENT_3_MODEL_INITIAL: TraceOperationKind.MODEL,
+        TraceStage.AGENT_3_MODEL_REPAIR: TraceOperationKind.MODEL,
+        TraceStage.FINAL_GATE: TraceOperationKind.GATE,
+        TraceStage.RUNTIME_PREFLIGHT: TraceOperationKind.GATE,
+        TraceStage.INPUT_VALIDATION: TraceOperationKind.GATE,
+        TraceStage.DOCUMENT_STORAGE: TraceOperationKind.WORKFLOW,
+        TraceStage.TELEMETRY_POLICY: TraceOperationKind.GATE,
+        TraceStage.AGENT_1_EXTRACTION: TraceOperationKind.AGENT,
+        TraceStage.CLASSIFICATION: TraceOperationKind.WORKFLOW,
+        TraceStage.DETERMINISTIC_EXTRACTION: TraceOperationKind.WORKFLOW,
+        TraceStage.SCHEMA_VALIDATION: TraceOperationKind.GATE,
+        TraceStage.EVIDENCE_GUARD: TraceOperationKind.GATE,
+        TraceStage.AGENT_1_FINALIZE: TraceOperationKind.WORKFLOW,
+        TraceStage.FINAL_REVIEW_DECISION: TraceOperationKind.GATE,
+    }
+)
+
+if frozenset(_TRACE_OPERATION_KIND_BY_STAGE) != frozenset(TraceStage):
+    raise RuntimeError("every trace stage must have one operation kind")
+
+
+def operation_kind_for_stage(stage: TraceStage) -> TraceOperationKind:
+    """Derive one closed semantic kind without accepting caller metadata."""
+
+    if not isinstance(stage, TraceStage):
+        raise TypeError("trace operation kind requires an allowlisted stage")
+    return _TRACE_OPERATION_KIND_BY_STAGE[stage]
 
 
 class TraceSpanOutcome(str, Enum):
@@ -174,6 +273,42 @@ class SanitizedTraceCause(BaseModel):
     reason_code: TelemetryReasonCode
 
 
+class SanitizedTraceDetails(BaseModel):
+    """Bounded operational details with no arbitrary metadata or values."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+        frozen=True,
+        strict=True,
+        revalidate_instances="always",
+    )
+
+    attempt_number: int | None = Field(default=None, ge=1, le=5)
+    tool_call_number: int | None = Field(default=None, ge=1, le=4)
+    decision_action: SafeTraceDecisionAction | None = None
+    tool_name: SafeTraceToolName | None = None
+    retry_number: Literal[1] | None = None
+    input_token_count: int | None = Field(default=None, ge=0, le=1_000_000)
+    output_token_count: int | None = Field(default=None, ge=0, le=1_000_000)
+
+    @model_validator(mode="after")
+    def validate_details(self) -> "SanitizedTraceDetails":
+        values = self.model_dump(exclude_none=True)
+        if not values:
+            raise ValueError("trace details cannot be empty")
+        if (self.input_token_count is None) != (self.output_token_count is None):
+            raise ValueError("trace token counts must be present as a pair")
+        if self.retry_number is not None and (
+            self.attempt_number is None or self.attempt_number <= 1
+        ):
+            raise ValueError("trace retry metadata requires a later attempt")
+        if self.decision_action == "complete" and self.tool_name is not None:
+            raise ValueError("complete decisions cannot name a tool")
+        if self.decision_action == "call_tool" and self.tool_name is None:
+            raise ValueError("tool decisions require an allowlisted tool name")
+        return self
+
+
 class SanitizedTraceSpan(BaseModel):
     """Completed parent/child span containing no payload or business identifier.
 
@@ -199,9 +334,12 @@ class SanitizedTraceSpan(BaseModel):
     outcome: TraceSpanOutcome
     started_at: datetime
     ended_at: datetime
+    # This monotonic lifecycle measurement stays local. OTLP and LangSmith use
+    # the exported start/end timestamps as their single displayed latency truth.
     duration_ms: int = Field(ge=0, le=86_400_000)
     document_type: SafeDocumentType | None = None
     causes: tuple[SanitizedTraceCause, ...] = ()
+    details: SanitizedTraceDetails | None = None
 
     @field_validator("started_at", "ended_at")
     @classmethod
@@ -228,6 +366,95 @@ class SanitizedTraceSpan(BaseModel):
             raise ValueError("trace span causes must be unique")
         if len(self.causes) > 16:
             raise ValueError("trace span cause count exceeds the safe limit")
+        detail_fields = (
+            set(self.details.model_dump(exclude_none=True))
+            if self.details is not None
+            else set()
+        )
+        allowed_detail_fields: dict[TraceStage, set[str]] = {
+            TraceStage.AGENT_2_MODEL_DECISION: {
+                "attempt_number",
+                "decision_action",
+                "tool_name",
+                "retry_number",
+            },
+            TraceStage.AGENT_2_MODEL_CALL: {
+                "attempt_number",
+                "decision_action",
+                "tool_name",
+                "retry_number",
+                "input_token_count",
+                "output_token_count",
+            },
+            TraceStage.AGENT_2_DECISION_GUARD: {
+                "attempt_number",
+                "decision_action",
+                "tool_name",
+                "retry_number",
+            },
+            TraceStage.AGENT_2_EXECUTE_TOOL: {
+                "tool_call_number",
+                "tool_name",
+            },
+            TraceStage.AGENT_2_TOOL_CALL: {
+                "tool_call_number",
+                "tool_name",
+            },
+            TraceStage.AGENT_3_MODEL_INITIAL: {
+                "attempt_number",
+                "input_token_count",
+                "output_token_count",
+            },
+            TraceStage.AGENT_3_MODEL_REPAIR: {
+                "attempt_number",
+                "retry_number",
+                "input_token_count",
+                "output_token_count",
+            },
+        }
+        if self.details is not None:
+            allowed = allowed_detail_fields.get(self.stage)
+            if allowed is None or not detail_fields.issubset(allowed):
+                raise ValueError("trace details are not allowed for this stage")
+        if self.stage in {
+            TraceStage.AGENT_2_MODEL_DECISION,
+            TraceStage.AGENT_2_MODEL_CALL,
+            TraceStage.AGENT_2_DECISION_GUARD,
+        } and (
+            self.details is None or self.details.attempt_number is None
+        ):
+            raise ValueError("Agent 2 decision spans require an attempt number")
+        if self.stage in {
+            TraceStage.AGENT_2_MODEL_DECISION,
+            TraceStage.AGENT_2_MODEL_CALL,
+            TraceStage.AGENT_2_DECISION_GUARD,
+        } and (
+            self.details is not None
+            and self.details.tool_name is not None
+            and self.details.decision_action != "call_tool"
+        ):
+            raise ValueError(
+                "Agent 2 decision spans can name a tool only for call_tool"
+            )
+        if self.stage in {
+            TraceStage.AGENT_2_EXECUTE_TOOL,
+            TraceStage.AGENT_2_TOOL_CALL,
+        } and (
+            self.details is None
+            or self.details.tool_call_number is None
+            or self.details.tool_name is None
+        ):
+            raise ValueError("Agent 2 tool spans require a call number and tool")
+        if self.stage is TraceStage.AGENT_3_MODEL_INITIAL and (
+            self.details is None or self.details.attempt_number != 1
+        ):
+            raise ValueError("the initial Critic span must be attempt one")
+        if self.stage is TraceStage.AGENT_3_MODEL_REPAIR and (
+            self.details is None
+            or self.details.attempt_number != 2
+            or self.details.retry_number != 1
+        ):
+            raise ValueError("the Critic repair span must be the single retry")
         return self
 
 
@@ -301,6 +528,12 @@ class ReviewTraceSpan:
 
         return self._stage
 
+    @property
+    def is_complete(self) -> bool:
+        """Report lifecycle state without exposing session internals."""
+
+        return self._ended
+
     def start_child(self, stage: TraceStage) -> "ReviewTraceSpan":
         """Create one active child beneath this still-active parent span."""
 
@@ -314,6 +547,7 @@ class ReviewTraceSpan:
         *,
         document_type: SafeDocumentType | None = None,
         causes: tuple[SanitizedTraceCause, ...] = (),
+        details: SanitizedTraceDetails | None = None,
     ) -> SanitizedTraceSpan:
         """Complete and emit this span exactly once through the safe sink."""
 
@@ -325,6 +559,7 @@ class ReviewTraceSpan:
                 outcome,
                 document_type=document_type,
                 causes=causes,
+                details=details,
             )
         except Exception:
             # A destination failure happens after local lifecycle cleanup,
@@ -427,6 +662,7 @@ class ReviewTraceSession:
         *,
         document_type: SafeDocumentType | None,
         causes: tuple[SanitizedTraceCause, ...],
+        details: SanitizedTraceDetails | None,
     ) -> SanitizedTraceSpan:
         if not isinstance(outcome, TraceSpanOutcome):
             raise TypeError("trace outcome must be allowlisted")
@@ -448,6 +684,7 @@ class ReviewTraceSession:
             duration_ms=duration_ms,
             document_type=document_type,
             causes=causes,
+            details=details,
         )
         with self._lock:
             self._active_span_ids.remove(handle.span_id)
@@ -601,7 +838,10 @@ __all__ = [
     "ReviewTraceSink",
     "ReviewTraceSpan",
     "SafeDocumentType",
+    "SafeTraceDecisionAction",
+    "SafeTraceToolName",
     "SanitizedTraceCause",
+    "SanitizedTraceDetails",
     "SanitizedTraceSpan",
     "SanitizedTelemetryEvent",
     "TelemetryComponent",
@@ -611,6 +851,8 @@ __all__ = [
     "TelemetryReasonCode",
     "TelemetrySink",
     "TraceCauseKind",
+    "TraceOperationKind",
     "TraceSpanOutcome",
     "TraceStage",
+    "operation_kind_for_stage",
 ]

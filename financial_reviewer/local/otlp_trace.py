@@ -12,9 +12,9 @@ What it owns:
 
 What it excludes:
     It performs no auto-instrumentation and has no prompt, document, financial
-    value, model-output, exception-message, arbitrary-attribute, retry, cloud,
-    or fallback path. Constructing this sink is the explicit opt-in; the
-    reviewer still uses ``NoOpReviewTraceSink`` by default.
+    value, model-output, exception-message, arbitrary-attribute, transport
+    retry, cloud, or fallback path. Constructing this sink is the explicit
+    opt-in; the reviewer still uses ``NoOpReviewTraceSink`` by default.
 """
 
 from __future__ import annotations
@@ -41,15 +41,17 @@ from financial_reviewer.foundation.config import (
 )
 from financial_reviewer.local.telemetry import (
     ReviewTraceExportError,
+    SanitizedTraceDetails,
     SanitizedTraceSpan,
     TraceSpanOutcome,
+    operation_kind_for_stage,
 )
 
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1"})
 _SERVICE_NAME = "multi-agent-financial-document-reviewer"
 _PROJECT_ID = "multi-agent-financial-document-reviewer"
-_TRACE_SCHEMA_VERSION = "1.0"
+_TRACE_SCHEMA_VERSION = "1.1"
 _OTLP_PROTOCOL = "http/protobuf"
 _RESOURCE_ATTRIBUTES = f"traceboard.project.id={_PROJECT_ID}"
 
@@ -290,6 +292,10 @@ class LocalOtlpTraceSink:
         otlp_span.attributes.extend(
             (
                 _string_attribute("review.stage", span.stage.value),
+                _string_attribute(
+                    "review.operation.kind",
+                    operation_kind_for_stage(span.stage).value,
+                ),
                 _string_attribute("review.outcome", span.outcome.value),
                 _string_attribute("review.schema.version", _TRACE_SCHEMA_VERSION),
                 _integer_attribute("review.cause.count", len(span.causes)),
@@ -319,6 +325,7 @@ class LocalOtlpTraceSink:
                     ),
                 )
             )
+        otlp_span.attributes.extend(_detail_attributes(span.details))
         return request.SerializeToString()
 
     @staticmethod
@@ -410,6 +417,63 @@ def _string_attribute(key: str, value: str) -> KeyValue:
 
 def _integer_attribute(key: str, value: int) -> KeyValue:
     return KeyValue(key=key, value=AnyValue(int_value=value))
+
+
+def _detail_attributes(
+    details: SanitizedTraceDetails | None,
+) -> tuple[KeyValue, ...]:
+    """Project each closed detail explicitly; never serialize arbitrary fields."""
+
+    if details is None:
+        return ()
+    attributes: list[KeyValue] = []
+    if details.attempt_number is not None:
+        attributes.append(
+            _integer_attribute("review.attempt.number", details.attempt_number)
+        )
+    if details.tool_call_number is not None:
+        attributes.append(
+            _integer_attribute(
+                "review.tool.call.number",
+                details.tool_call_number,
+            )
+        )
+    if details.decision_action is not None:
+        attributes.append(
+            _string_attribute(
+                "review.decision.action",
+                details.decision_action,
+            )
+        )
+    if details.tool_name is not None:
+        attributes.append(
+            _string_attribute("review.tool.name", details.tool_name)
+        )
+    if details.retry_number is not None:
+        attributes.append(
+            _integer_attribute("review.retry.number", details.retry_number)
+        )
+    if (
+        details.input_token_count is not None
+        and details.output_token_count is not None
+    ):
+        attributes.extend(
+            (
+                _integer_attribute(
+                    "review.model.token.ingress.count",
+                    details.input_token_count,
+                ),
+                _integer_attribute(
+                    "review.model.token.egress.count",
+                    details.output_token_count,
+                ),
+                _integer_attribute(
+                    "review.model.token.total.count",
+                    details.input_token_count + details.output_token_count,
+                ),
+            )
+        )
+    return tuple(attributes)
 
 
 def _string_array_attribute(key: str, values: tuple[str, ...]) -> KeyValue:

@@ -6,23 +6,25 @@ Why this file exists:
     reinterpret financial values or blindly trust an upstream result.
 
 What this file owns:
-    The pay-stub/W-2 ``IncomeVerificationRequest`` assembly rule, the amount-free
+    The literal cross-document identity gate, pay-stub/W-2
+    ``IncomeVerificationRequest`` assembly rule, amount-free
     ``CriticReviewRequest`` assembly rule, input revalidation, artifact-linkage
     checks, random evidence references, and sanitized rejection codes.
 
 What it does not own:
     It does not extract documents, call the Verification Agent, execute tools,
-    normalize money, compare income, route LangGraph, or make a final decision.
-    Bank-statement payroll evidence remains a later approved increment.
+    normalize money, compare income, route LangGraph, or make the final release
+    decision. Bank-statement payroll evidence remains a later approved increment.
 """
 
 from __future__ import annotations
 
+import unicodedata
 from collections.abc import Sequence
 from enum import Enum
 from uuid import uuid4
 
-from pydantic import TypeAdapter, ValidationError
+from pydantic import TypeAdapter, ValidationError, model_validator
 
 from financial_reviewer.agents.agent2_verification import (
     ComparisonResult,
@@ -45,8 +47,10 @@ from financial_reviewer.foundation.schemas import (
     DocumentType,
     PayStubExtraction,
     SourceProvenance,
+    StrictModel,
     SupportedIntegerField,
     SupportedMoneyField,
+    SupportedStringField,
     TaxFormExtraction,
     ValidatedExtraction,
 )
@@ -97,6 +101,177 @@ class CriticHandoffError(ValueError):
 
         self.code = code
         super().__init__(code.value)
+
+
+class IdentityMismatchDimension(str, Enum):
+    """Closed identity dimensions safe for routing, traces, and public output."""
+
+    EMPLOYEE = "employee"
+    EMPLOYER_NAME = "employer_name"
+    EMPLOYER_EIN = "employer_ein"
+    MULTIPLE = "multiple"
+
+
+class IdentityGateStatus(str, Enum):
+    """Deterministic outcome of the cross-document identity policy."""
+
+    MATCHED = "matched"
+    MISMATCHED = "mismatched"
+    NOT_APPLICABLE = "not_applicable"
+
+
+class IdentityGateFailureCode(str, Enum):
+    """Sanitized operational failures distinct from an identity mismatch."""
+
+    INVALID_INPUT = "invalid_input"
+    INVALID_IDENTITY_EVIDENCE = "invalid_identity_evidence"
+
+
+class IdentityGateError(ValueError):
+    """Fail closed without retaining an identity value or rejected artifact."""
+
+    def __init__(self, code: IdentityGateFailureCode) -> None:
+        self.code = code
+        super().__init__(code.value)
+
+
+class IdentityGateResult(StrictModel):
+    """PII-free decision returned by the literal cross-document identity gate."""
+
+    status: IdentityGateStatus
+    mismatch_dimension: IdentityMismatchDimension | None = None
+
+    @model_validator(mode="after")
+    def validate_status_dimension(self) -> "IdentityGateResult":
+        """Require a mismatch dimension exactly when the gate finds a mismatch."""
+
+        if (self.status is IdentityGateStatus.MISMATCHED) is (
+            self.mismatch_dimension is None
+        ):
+            raise ValueError("identity gate status and mismatch dimension disagree")
+        return self
+
+
+class CrossDocumentIdentityGate:
+    """Apply the approved literal-match-v1 policy before Agent 2.
+
+    Only one pay-stub/W-2 pair has comparable identity in this increment. Values
+    are normalized with Unicode NFC and surrounding-whitespace trimming only;
+    case, punctuation, internal whitespace, compatibility characters, and EIN
+    formatting remain significant. Other document combinations continue to the
+    existing verification handoff, which owns their support decision.
+    """
+
+    __slots__ = ()
+
+    _IDENTITY_FIELDS: tuple[tuple[IdentityMismatchDimension, str], ...] = (
+        (IdentityMismatchDimension.EMPLOYEE, "employee_name"),
+        (IdentityMismatchDimension.EMPLOYER_NAME, "employer_name"),
+        (IdentityMismatchDimension.EMPLOYER_EIN, "employer_ein"),
+    )
+
+    @staticmethod
+    def evaluate(
+        extractions: Sequence[ValidatedExtraction],
+    ) -> IdentityGateResult:
+        """Return a safe identity decision or reject invalid supported evidence."""
+
+        try:
+            extraction_count = len(extractions)
+        except (AttributeError, TypeError):
+            raise IdentityGateError(IdentityGateFailureCode.INVALID_INPUT) from None
+        if isinstance(extractions, (str, bytes)) or extraction_count != 2:
+            raise IdentityGateError(IdentityGateFailureCode.INVALID_INPUT)
+
+        validated = tuple(
+            CrossDocumentIdentityGate._revalidate_extraction(item)
+            for item in extractions
+        )
+        pay_stubs = [item for item in validated if isinstance(item, PayStubExtraction)]
+        tax_forms = [item for item in validated if isinstance(item, TaxFormExtraction)]
+        if len(pay_stubs) != 1 or len(tax_forms) != 1:
+            return IdentityGateResult(status=IdentityGateStatus.NOT_APPLICABLE)
+
+        pay_stub = pay_stubs[0]
+        tax_form = tax_forms[0]
+        CrossDocumentIdentityGate._validate_supported_identity(pay_stub)
+        CrossDocumentIdentityGate._validate_supported_identity(tax_form)
+
+        mismatches = tuple(
+            dimension
+            for dimension, field_name in CrossDocumentIdentityGate._IDENTITY_FIELDS
+            if CrossDocumentIdentityGate._normalized_identity_value(
+                getattr(pay_stub.fields, field_name)
+            )
+            != CrossDocumentIdentityGate._normalized_identity_value(
+                getattr(tax_form.fields, field_name)
+            )
+        )
+        if not mismatches:
+            return IdentityGateResult(status=IdentityGateStatus.MATCHED)
+        dimension = (
+            mismatches[0]
+            if len(mismatches) == 1
+            else IdentityMismatchDimension.MULTIPLE
+        )
+        return IdentityGateResult(
+            status=IdentityGateStatus.MISMATCHED,
+            mismatch_dimension=dimension,
+        )
+
+    @staticmethod
+    def _revalidate_extraction(item: object) -> ValidatedExtraction:
+        """Rebuild one discriminated extraction without retaining rejected input."""
+
+        try:
+            payload = item.model_dump(mode="python", warnings="none")  # type: ignore[attr-defined]
+            return _VALIDATED_EXTRACTION_ADAPTER.validate_python(payload)
+        except (AttributeError, TypeError, ValueError, ValidationError):
+            raise IdentityGateError(IdentityGateFailureCode.INVALID_INPUT) from None
+
+    @staticmethod
+    def _validate_supported_identity(
+        extraction: PayStubExtraction | TaxFormExtraction,
+    ) -> None:
+        """Require guarded, same-document provenance for every compared field."""
+
+        expected_type = (
+            DocumentType.PAY_STUB
+            if isinstance(extraction, PayStubExtraction)
+            else DocumentType.TAX_FORM
+        )
+        if (
+            not extraction.metadata.evidence_guard_passed
+            or extraction.classification.document_type is not expected_type
+        ):
+            raise IdentityGateError(
+                IdentityGateFailureCode.INVALID_IDENTITY_EVIDENCE
+            )
+        for _dimension, field_name in CrossDocumentIdentityGate._IDENTITY_FIELDS:
+            identity_field = getattr(extraction.fields, field_name)
+            if (
+                not isinstance(identity_field, SupportedStringField)
+                or not identity_field.provenance
+                or any(
+                    source.document_id != extraction.document_id
+                    for source in identity_field.provenance
+                )
+            ):
+                raise IdentityGateError(
+                    IdentityGateFailureCode.INVALID_IDENTITY_EVIDENCE
+                )
+            if not CrossDocumentIdentityGate._normalized_identity_value(
+                identity_field
+            ):
+                raise IdentityGateError(
+                    IdentityGateFailureCode.INVALID_IDENTITY_EVIDENCE
+                )
+
+    @staticmethod
+    def _normalized_identity_value(field: SupportedStringField) -> str:
+        """Apply NFC and outer trimming, deliberately preserving all else."""
+
+        return unicodedata.normalize("NFC", field.value.strip())
 
 
 class VerificationInputAssembler:
@@ -443,9 +618,15 @@ class CriticInputAssembler:
 
 
 __all__ = [
+    "CrossDocumentIdentityGate",
     "CriticHandoffError",
     "CriticHandoffFailureCode",
     "CriticInputAssembler",
+    "IdentityGateError",
+    "IdentityGateFailureCode",
+    "IdentityGateResult",
+    "IdentityGateStatus",
+    "IdentityMismatchDimension",
     "VerificationHandoffError",
     "VerificationHandoffFailureCode",
     "VerificationInputAssembler",
