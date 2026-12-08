@@ -1,6 +1,6 @@
 # Multi-Agent Financial Document Reviewer
 
-This repository contains intentionally small slices of a local-first financial-document review workflow. The Extractor Agent supports three known synthetic templates—pay stub, W-2, and bank statement—with deterministic classification, label/value extraction, code-owned provenance, schema validation, evidence validation, and a fail-closed release decision. A higher-level LangGraph reviews a pay-stub/W-2 pair, applies a deterministic cross-document identity gate, runs both deterministic handoff assemblers, invokes the bounded Verification and Critic Agents, and applies a code-owned final gate. Only a consistent, grounded review result is released downstream; this is not credit, claim, or other financial approval.
+This repository contains intentionally small slices of a local-first financial-document review workflow. The Extractor Agent supports three known synthetic templates—pay stub, W-2, and bank statement—with deterministic classification, label/value extraction, code-owned provenance, schema validation, evidence validation, and a fail-closed release decision. A higher-level LangGraph reviews a pay-stub/W-2 pair, applies a deterministic cross-document identity gate, runs both deterministic handoff assemblers, invokes the bounded Verification and Critic Agents, and applies a code-owned final gate. Only a consistent, grounded review result is released downstream; this is not credit, claim, or other financial approval. ADR-001 plans managed inference on Amazon Bedrock.
 
 See the concise [architecture overview](docs/architecture/architecture.md) for
 the system flow, trust boundaries, state separation, and agent responsibilities.
@@ -78,7 +78,7 @@ flowchart LR
     VERIFY -. failed .-> FINAL
     CGUARD -. invalid .-> FINAL
 
-    OLLAMA["Local Ollama only<br/>no cloud fallback"] -. bounded inference .-> VERIFY
+    OLLAMA["Local Ollama today<br/>Bedrock planned (ADR-001)<br/>no fallback"] -. bounded inference .-> VERIFY
     OLLAMA -. bounded inference .-> CRITIC
     PRIVATE["Private run-scoped artifacts<br/>document evidence · verification · critic result"] -. local evidence .-> EXTRACT
     PRIVATE -. local evidence .-> VERIFY
@@ -117,7 +117,7 @@ separate internal LangGraph.
 
 - Only explicitly marked synthetic UTF-8 `.txt` documents are accepted.
 - Document bytes remain in a permission-restricted local store.
-- Agent 1's pay-stub, W-2, and bank-statement paths make no model call. The multi-agent income-review path uses only the guarded loopback Ollama adapter for Agents 2 and 3, with no cloud fallback.
+- Agent 1's pay-stub, W-2, and bank-statement paths make no model call. The multi-agent income-review path uses only the guarded loopback Ollama adapter for Agents 2 and 3, with no cloud fallback. ADR-001 plans a Bedrock provider behind the same guards. No silent fallback between providers.
 - Raw document text, model output, extracted values, and local correlation/document IDs never enter callback-visible LangGraph state.
 - Logs and local JSONL audit records accept only closed, typed operational metadata.
 - One random review trace links preflight, intake, storage, Agent 1 graph nodes,

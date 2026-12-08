@@ -1,0 +1,131 @@
+# ADR-001: Move model inference from local Ollama to Amazon Bedrock
+
+| Field | Value |
+|---|---|
+| Status | Proposed |
+| Date | 2026-12-01 |
+| Deciders | Project owner |
+| Supersedes | The "local Ollama only, no cloud fallback" rule (README, architecture.md) |
+| Affects | Agent 2 (verification), Agent 3 (critic), startup configuration, deployment |
+
+## 1. Context
+
+Today, Agent 2 and Agent 3 call a local Ollama model (`qwen2.5:3b`) on loopback only.
+Startup validation rejects any non-loopback endpoint and requires
+`FINANCIAL_REVIEWER_ALLOW_CLOUD_FALLBACK=false`.
+
+The goal behind that rule was never "no cloud". The goal was:
+
+1. No model vendor can see the document data.
+2. Nothing trains on the data.
+3. The data stays inside a boundary that we control or contract for.
+
+"Local only" was the cheapest way to meet that goal in a prototype.
+
+For production, we do not have the GPU or CPU capacity to run, patch, scale and
+monitor a model stack. A managed service removes that work.
+
+Agent 1 (extraction), the cross-document identity gate and the final gate make no
+model calls. This ADR does not change them.
+
+## 2. Decision
+
+We move inference for Agent 2 and Agent 3 to Amazon Bedrock.
+
+| Item | Decision |
+|---|---|
+| Source region | `us-east-1` (N. Virginia) |
+| Model family | Anthropic Claude Haiku. The exact version is chosen in Phase 3 from eval results. |
+| Invocation path | `bedrock-runtime` Converse API, through the **US geographic** cross-region inference profile (`us.` prefix). Never the `global.` profile. |
+| Local development and tests | `OllamaProvider` stays for offline tests and local development. |
+| Provider selection | One explicit setting. No default provider. No fallback between providers. |
+| Model invocation logging | On. Encrypted with a customer-managed KMS key. Short retention (period: open item O-3). |
+
+### 2.1 Region fact that changes the data boundary
+
+On `bedrock-runtime`, Claude Haiku models in `us-east-1` do not support in-region
+invocation. They require an inference profile. The US geographic profile, called
+from `us-east-1`, can route a request to `us-east-1`, `us-east-2` or `us-west-2`.
+
+Consequences:
+
+- The data boundary is "the AWS US geography", not "one region".
+- The `global.` profile can route outside the US. We do not allow it.
+- IAM must allow the inference profile ARN **and** the foundation-model ARNs in all
+  three destination regions, with a condition on `bedrock:InferenceProfileArn`.
+- A service control policy (SCP) that denies `us-east-2` or `us-west-2` will break
+  inference. Check this before Phase 2.
+
+## 3. What we keep (non-negotiable)
+
+- Deterministic extraction (Agent 1 makes no model call).
+- The cross-document identity gate runs before any model call. A mismatch goes to human review.
+- Bounded agents: Agent 2 has at most 5 model decisions, 4 tool calls and 1 invalid-decision retry. It uses only 3 closed tools.
+- Agent 3 (critic) has no tools. It has one schema repair.
+- Schema validation of every model output, in code.
+- The final gate is the only release authority. It reads a fixed policy table. It fails closed.
+- Sensitive values stay out of LangGraph state, in private run-scoped maps.
+- No silent fallback between providers.
+
+## 4. What we give up
+
+| Before | After |
+|---|---|
+| Data never leaves our own machine or account. | Data is processed inside the AWS US geography under contract. Model providers have no access to prompts or outputs. Bedrock does not train on them. |
+| No vendor dependency at run time. | Run time depends on Bedrock availability and quotas. |
+| Inference cost is hardware only. | Inference cost is per token. A budget alarm is required. |
+
+## 5. Controls that replace "local only"
+
+| Goal | Control |
+|---|---|
+| No public network path | VPC interface endpoint (AWS PrivateLink) for `bedrock-runtime`. |
+| Only approved models | IAM policy names the inference profile ARN and the foundation-model ARNs. No wildcards. |
+| No silent provider change | Startup fails if the provider setting is missing, unknown or inconsistent. |
+| Prompts in logs are protected | Invocation logs encrypted with a customer-managed KMS key. Short retention. Restricted read access. |
+| Audit | CloudTrail for Bedrock API calls. |
+| Secrets | AWS Secrets Manager. No secrets in environment files. |
+| Cost | AWS Budgets alarm. |
+| Data minimization | Unchanged. The model sees only the minimized evidence it sees today. |
+
+## 6. Implementation plan
+
+| Phase | Work |
+|---|---|
+| 0 | This ADR. Reword the "local only" claims in README and architecture.md to "local Ollama today, Bedrock planned (ADR-001)". Do not delete claims that the code still enforces. |
+| 1 | `InferenceProvider` interface. `OllamaProvider` and `BedrockProvider` (Converse API). Replace the cloud-fallback check with a fail-closed provider setting. Keep schema validation and retry limits in code. Update README and architecture.md to "supported" only after the code and tests are done. |
+| 2 | PrivateLink endpoint, IAM, invocation logging with KMS, Secrets Manager, CloudTrail, budget alarm. |
+| 3 | Re-run the 324 offline tests. Re-run the OWASP LLM Top 10 suite on Bedrock and record the new baseline. Compare decision agreement, escalation rate, latency and cost with the Ollama baseline. Choose the Haiku version. |
+| 4 | IaC, ECS Fargate (or Lambda), CI/CD with tests and evals as a release gate, CloudWatch metrics. |
+
+## 7. Validation (how we know the decision works)
+
+- All 324 offline tests pass with `OllamaProvider`.
+- The OWASP suite on Bedrock has no new FAIL rows compared to the Ollama baseline.
+- Decision agreement with the Ollama baseline is measured and recorded. Every disagreement is explained.
+- Startup fails closed in each of these cases: provider missing, provider unknown, Bedrock selected without a model allowlist.
+
+## 8. When to reverse this decision
+
+Reverse when a contract or regulation requires on-premises or air-gapped inference.
+Then use the on-prem deployment profile: the same code, a self-hosted open-weight
+model (vLLM, TGI or NVIDIA NIM), no internet egress, signed weights and the same eval gate.
+
+## 9. Open items
+
+| ID | Item |
+|---|---|
+| O-1 | Claude Haiku version (decided in Phase 3 from eval results). |
+| O-2 | Same model for Agent 2 and Agent 3, or different models. |
+| O-3 | Invocation log retention period and log destination (CloudWatch Logs, S3 or both). |
+| O-4 | Monthly AWS budget. |
+| O-5 | Synthetic data only, or add a redaction / PII layer before real documents. |
+| O-6 | Is the US geography boundary acceptable, or must inference stay in one region? If one region is required: Claude Haiku 4.5 on the `bedrock-mantle` endpoint supports in-region calls in `us-east-1`, but only through the Messages API (not Converse), so it needs a second adapter. Claude Haiku 5.5 has no in-region option in `us-east-1`. (Checked against the AWS model cards, Dec 3, 2026.) |
+| O-7 | Do any SCPs in the target account deny `us-east-2` or `us-west-2`? |
+
+## 10. References
+
+- [Claude Haiku 5.5 model card, Amazon Bedrock](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-anthropic-claude-haiku-5-5.html)
+- [Claude Haiku 4.5 model card, Amazon Bedrock](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-anthropic-claude-haiku-4-5.html)
+- [Claude 3 Haiku model card, Amazon Bedrock](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-anthropic-claude-3-haiku.html) (end of life in most regions since Sep 10, 2026)
+- [Supported Regions and models for inference profiles](https://docs.aws.amazon.com/bedrock/latest/userguide/inference-profiles-support.html)
