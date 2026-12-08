@@ -126,7 +126,9 @@ separate internal LangGraph.
 - Trace handles and identifiers stay outside LangGraph state, model context,
   audit metadata, and public review outcomes.
 - Ambient LangSmith/LangChain tracing, collectors, debug, and verbose callbacks fail closed.
-- The future LangSmith sink is disabled by type and receives no local identifiers.
+- Production LangSmith tracing is disabled by type. A separate explicit
+  synthetic-evaluation adapter can publish only locally evaluated, admitted,
+  closed trace projections and receives no document material or PII.
 - A missing, duplicate, conflicting, empty, malformed, or unverifiable field routes to human review; it cannot cross the release envelope.
 - Bank-statement extraction is limited to the declared statement fields and monthly-deposit total; transaction analysis and spending categorization are out of scope.
 
@@ -142,9 +144,35 @@ uv run pytest -q
 ```
 
 `pyproject.toml` and `uv.lock` are canonical. This standalone project does not
-include cloud-inference SDKs or dependencies from the older reference
-experiments. The LangSmith package is used only to detect and reject active
-tracing contexts; telemetry export remains disabled.
+include a cloud-inference provider. LangSmith is isolated to the explicit
+synthetic-evaluation package; ambient production tracing and automatic
+instrumentation remain disabled.
+
+## Week 4 deterministic evaluation
+
+The local 40-case suite covers common and high-value workflows, ambiguous and
+risky edge cases, known failures, and adversarial inputs. It evaluates outcome,
+policy route, agent trajectory, resource bounds, trace completeness, and trace
+privacy before any trace can be published to LangSmith:
+
+```bash
+uv run python -m financial_reviewer.evals.run_golden_evaluation
+```
+
+The command is local-only and emits one sanitized JSON result. The separate
+LangSmith command first performs the same complete local run and then publishes
+only the admitted PII-free projection:
+
+```bash
+uv run python -m financial_reviewer.evals.run_release_candidate_experiment
+```
+
+The current reviewed CSV records human approval for expected tool-call paths
+only; all remaining labels still require human approval. CI therefore runs the
+suite in report-only mode even though the immutable release-candidate experiment
+passes all six deterministic evaluators. See the [Week 4 evaluation report](docs/evaluations/week4-evaluation.md)
+for the exact metrics, evidence links, privacy contract, and manual promotion
+criteria.
 
 ## Local run
 
@@ -173,11 +201,11 @@ outcome = reviewer.review(
 print(outcome.status, outcome.failure_code)
 ```
 
-Accepted local-model configuration is deliberately narrow: `FINANCIAL_REVIEWER_OLLAMA_BASE_URL`, `FINANCIAL_REVIEWER_OLLAMA_MODEL`, `FINANCIAL_REVIEWER_OLLAMA_ALLOWED_MODELS`, deterministic generation/resource limits, and `FINANCIAL_REVIEWER_ALLOW_CLOUD_FALLBACK=false`. `.env` files are not loaded by the reviewer.
+Accepted local-model configuration is deliberately narrow: `FINANCIAL_REVIEWER_OLLAMA_BASE_URL`, `FINANCIAL_REVIEWER_OLLAMA_MODEL`, `FINANCIAL_REVIEWER_OLLAMA_ALLOWED_MODELS`, deterministic generation/resource limits, and `FINANCIAL_REVIEWER_ALLOW_CLOUD_FALLBACK=false`. `.env` files are not loaded by the production reviewer; explicit evaluation commands use a restricted parser for the two approved LangSmith credential fields.
 
 The graph nodes are `classify → deterministic_extract → schema_validate → evidence_guard → finalize`. There is no loop, retry edge, tool call, or LLM node in this slice. The longest successful path executes five application nodes; LangGraph also has a separate recursion safety limit of eight supersteps.
 
-The higher-level income-review graph is `extract_documents → cross_document_identity_gate → verification_input_assemble → verification → critic_input_assemble → critic → final_gate`, with fail-closed conditional routes to the final gate. The Verification Agent owns a separate five-node LangGraph—`validate_request`, `model_decision`, `decision_guard`, `execute_tool`, and `finalize`—so its bounded model/tool loop is explicit and testable.
+The higher-level income-review graph is `extract_documents → cross_document_identity_gate → verification_input_assemble → verification → critic_input_assemble → critic → final_gate`, with fail-closed conditional routes to the final gate. Identity mismatch stops before Agent 2 and Agent 3. The Verification Agent owns a separate five-node LangGraph—`validate_request`, `model_decision`, `decision_guard`, `execute_tool`, and `finalize`—so its bounded model/tool loop is explicit and testable.
 
 Every call to `review()` now creates one vendor-neutral parent/child trace:
 
@@ -245,9 +273,10 @@ outcome names, safe document classifications, durations, and allowlisted cause
 codes are transmitted. The adapter never includes document text, extracted
 values, prompts, model output, local audit identifiers, or exception messages.
 Traceboard forwarding remains a separate explicit Traceboard-process setting;
-the reviewer does not construct a LangSmith client. A typed local exporter
-failure is counted by the private trace session but does not change the review
-outcome; mandatory local audit behavior remains independent.
+the production reviewer does not construct a LangSmith client. The evaluation
+package owns its own opt-in LangSmith client and a closed trace projection. A
+typed exporter failure is counted by the private trace session but does not
+change the review outcome; mandatory local audit behavior remains independent.
 
 State sharing is split deliberately:
 

@@ -13,7 +13,8 @@ inference is restricted to loopback Ollama with no cloud fallback.
 flowchart LR
     INPUT["Synthetic local documents"] --> VALIDATE["Secure input validation"]
     VALIDATE --> EXTRACT["Extractor Agent"]
-    EXTRACT --> VH["Verification handoff guard"]
+    EXTRACT --> IDENTITY{"Cross-document identity gate"}
+    IDENTITY -->|match| VH["Verification handoff guard"]
     VH --> VERIFY["Verification Agent"]
     VERIFY --> CH["Critic handoff guard"]
     CH --> CRITIC["Critic Agent"]
@@ -22,6 +23,7 @@ flowchart LR
     GATE -->|failed, unsupported, or uncertain| HUMAN["Human review"]
 
     EXTRACT -. failure .-> GATE
+    IDENTITY -->|mismatch| HUMAN
     VH -. failure .-> GATE
     VERIFY -. failure .-> GATE
     CH -. failure .-> GATE
@@ -57,6 +59,7 @@ a bounded node in the main orchestrator and does not own an internal LangGraph.
 | --- | --- | --- |
 | Secure intake | Validate synthetic marker, type, size, and encoding | Deterministic |
 | Extractor Agent | Classify and extract fields with source provenance | Five-node deterministic LangGraph |
+| Identity gate | Compare employee, employer and EIN evidence before Agent 2 | Deterministic and fail closed |
 | Verification handoff | Assemble an evidence-guarded pay-stub/W-2 request | Deterministic |
 | Verification Agent | Normalize and compare income evidence | Bounded five-node LangGraph with local tools |
 | Critic handoff | Link the verification result to supporting evidence | Deterministic |
@@ -77,10 +80,12 @@ callbacks, logs, traces, or routing state.
 ## Agent limits
 
 - Extractor: no model calls, tools, or retries.
+- Identity gate: Unicode NFC and surrounding-whitespace normalization only;
+  any other identity representation mismatch stops before Agents 2 and 3.
 - Verification: at most five model decisions, four local tool calls, and one
   invalid-decision retry.
 - Critic: at most one initial decision and one schema-repair attempt; no tools.
-- Orchestrator: six application nodes with conditional failure routes to the
+- Orchestrator: seven application nodes with conditional failure routes to the
   final gate.
 
 ## Local trust boundary
@@ -92,6 +97,25 @@ callbacks, logs, traces, or routing state.
 - Logs, audit records, and optional OTLP spans contain only sanitized,
   allowlisted operational metadata.
 
+## Evaluation-only LangSmith boundary
+
+The production reviewer remains local-only and cannot enable LangSmith tracing.
+The separate `financial_reviewer/evals/` package runs a hash-attested 40-case
+synthetic dataset through the real workflow, applies deterministic outcome,
+route, trajectory, resource, trace-completeness and trace-privacy evaluators,
+and then considers a trace for export.
+
+Only an explicit declared-synthetic evaluation context can obtain the
+revocable LangSmith permit. The exported projection contains closed stages,
+tool names, statuses, reason codes, counts and timings. Document text, names,
+EINs, amounts, prompts, model responses, chain-of-thought and local identifiers
+remain outside the cloud boundary.
+
+The report-only CI path calls the local evaluator and has no LangSmith secret.
+The cloud publisher is a separate command and cannot alter the local financial
+review decision. See the [Week 4 evaluation report](../evaluations/week4-evaluation.md)
+for dataset status, measured results and promotion criteria.
+
 ## Code navigation
 
 ```text
@@ -102,6 +126,7 @@ financial_reviewer/
 │   ├── agent1_extraction.py        # Deterministic extraction behavior
 │   ├── agent2_verification.py      # Bounded verification loop and local tools
 │   └── agent3_critic.py            # Bounded critic decision boundary
+├── evals/                          # Local evaluation and opt-in LangSmith boundary
 ├── foundation/                    # Schemas, intake, configuration, handoffs
 └── local/                         # Model, storage, audit, and trace adapters
 ```
