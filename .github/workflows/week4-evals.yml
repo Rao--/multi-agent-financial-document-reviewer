@@ -1,0 +1,78 @@
+name: Week 4 agentic evaluation
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: week4-evals-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test-and-report:
+    name: Tests and report-only golden evaluation
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    # This job is deliberately secret-free. In particular, it does not receive
+    # a LangSmith API key on pull requests and cannot upload traces or feedback.
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          version: "0.11.24"
+          enable-cache: true
+
+      - name: Install Python
+        run: uv python install 3.11
+
+      - name: Install locked dependencies
+        run: uv sync --frozen
+
+      - name: Run complete test suite
+        run: uv run pytest -q -p no:cacheprovider
+
+      - name: Run sanitized 40-case evaluation
+        id: golden-evaluation
+        continue-on-error: true
+        run: >-
+          uv run python -m financial_reviewer.evals.run_golden_evaluation
+          > "${{ runner.temp }}/week4-evaluation-result.json"
+
+      - name: Publish evaluation summary
+        if: always()
+        run: |
+          result="${{ runner.temp }}/week4-evaluation-result.json"
+          if [ ! -s "$result" ]; then
+            echo "### Week 4 evaluation" >> "$GITHUB_STEP_SUMMARY"
+            echo "The report-only evaluation did not produce a result artifact." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if ! jq -e . "$result" > /dev/null; then
+            echo "### Week 4 evaluation" >> "$GITHUB_STEP_SUMMARY"
+            echo "The report-only evaluation produced an invalid result artifact." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          echo "### Week 4 evaluation (report-only)" >> "$GITHUB_STEP_SUMMARY"
+          echo '```json' >> "$GITHUB_STEP_SUMMARY"
+          jq '{status, evaluated_case_count, quality_pass_count, quality_failure_count, false_release_count, total_span_count, metrics}' "$result" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          echo "This result is evidence only and does not yet gate the build." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload sanitized evaluation result
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: week4-evaluation-result-${{ github.run_id }}
+          path: ${{ runner.temp }}/week4-evaluation-result.json
+          if-no-files-found: warn
+          retention-days: 14

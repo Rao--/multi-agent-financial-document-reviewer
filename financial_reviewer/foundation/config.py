@@ -20,7 +20,10 @@ from __future__ import annotations
 
 import os
 import re
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 from typing import Final, Literal, Self
 from urllib.parse import urlsplit
 
@@ -39,6 +42,26 @@ TRACING_ENVIRONMENT_VARIABLES: Final[tuple[str, ...]] = (
     "LANGCHAIN_VERBOSE",
 )
 """Ambient tracing switches that are forbidden for the local workflow."""
+
+SYNTHETIC_EVALUATION_LANGSMITH_PROJECT: Final[str] = (
+    "financial-reviewer-week4-evals"
+)
+"""The only cloud trace project allowed by the synthetic evaluation permit."""
+
+
+@dataclass(slots=True)
+class _SyntheticEvaluationTracePermit:
+    """Revocable capability bound to one attested client and fixed project."""
+
+    client: object
+    project_name: str
+    runtime: object
+    active: bool = True
+
+
+_SYNTHETIC_EVALUATION_TRACE_PERMIT: ContextVar[
+    _SyntheticEvaluationTracePermit | None
+] = ContextVar("financial_reviewer_synthetic_eval_trace_permit", default=None)
 
 # Narrow default model allowlist; additional local identifiers require an
 # explicit configuration decision rather than silently accepting any model.
@@ -73,13 +96,100 @@ def _ambient_value_is_truthy(value: str | None) -> bool:
     return value.strip().casefold() not in _EXPLICIT_FALSE_VALUES
 
 
+@contextmanager
+def _authorize_synthetic_evaluation_tracing(
+    *,
+    runtime: object,
+    declared_synthetic: bool,
+) -> Iterator[tuple[object, str]]:
+    """Grant one non-reentrant, client-bound permit to the eval runtime.
+
+    This private context does not enable tracing. The evaluation runtime must
+    enter a matching LangSmith context after this permit is active. Keeping the
+    permit separate from LangSmith prevents an API key or ambient flag from
+    becoming authorization by itself.
+    """
+
+    ensure_cloud_tracing_disabled()
+    try:
+        from financial_reviewer.evals.langsmith_runtime import LangSmithEvalRuntime
+
+        if type(runtime) is not LangSmithEvalRuntime or declared_synthetic is not True:
+            raise TypeError
+        client = runtime._authorized_client()
+        project_name = runtime.settings.project_name
+    except Exception:
+        raise UnsafeRuntimeConfigurationError(
+            "The synthetic evaluation tracing authorization is invalid."
+        ) from None
+    if project_name != SYNTHETIC_EVALUATION_LANGSMITH_PROJECT:
+        raise UnsafeRuntimeConfigurationError(
+            "The synthetic evaluation tracing authorization is invalid."
+        )
+    if _SYNTHETIC_EVALUATION_TRACE_PERMIT.get() is not None:
+        raise UnsafeRuntimeConfigurationError(
+            "Synthetic evaluation tracing contexts cannot be nested."
+        )
+    permit = _SyntheticEvaluationTracePermit(
+        client=client,
+        project_name=project_name,
+        runtime=runtime,
+    )
+    token = _SYNTHETIC_EVALUATION_TRACE_PERMIT.set(permit)
+    try:
+        yield client, project_name
+    finally:
+        # ContextVars are copied into newly-created asyncio tasks. Mutating the
+        # shared permit before resetting this task's token revokes those copies
+        # as well, preventing authorization from surviving lexical scope exit.
+        permit.active = False
+        _SYNTHETIC_EVALUATION_TRACE_PERMIT.reset(token)
+
+
+def _authorized_langsmith_parent(
+    parent: object,
+    permit: _SyntheticEvaluationTracePermit,
+) -> bool:
+    """Accept only a replica-free RunTree chain owned by the permitted client."""
+
+    try:
+        from langsmith.run_trees import RunTree
+    except (ImportError, AttributeError):
+        return False
+
+    current = parent
+    visited: set[int] = set()
+    for _ in range(256):
+        if current is None:
+            return True
+        if not isinstance(current, RunTree) or id(current) in visited:
+            return False
+        visited.add(id(current))
+        try:
+            if (
+                current.client is not permit.client
+                or current.session_name != permit.project_name
+                or current.replicas != []
+                or current.dangerously_allow_filesystem is not False
+                or bool(current.attachments)
+            ):
+                return False
+            current = current.parent_run
+        except Exception:
+            return False
+    return False
+
+
 def ensure_cloud_tracing_disabled(
     environ: Mapping[str, str] | None = None,
 ) -> None:
-    """Fail closed if ambient or programmatic LangSmith tracing is enabled.
+    """Fail closed unless tracing has the exact synthetic-eval capability.
 
     Values are intentionally omitted from the exception so a configuration
-    secret cannot be copied into a log or audit record.
+    secret cannot be copied into a log or audit record. Ambient tracing and
+    console modes are always forbidden. Programmatic tracing is accepted only
+    while the private, client-bound evaluation permit matches the complete
+    LangSmith context.
     """
 
     source = os.environ if environ is None else environ
@@ -132,13 +242,58 @@ def ensure_cloud_tracing_disabled(
         raise UnsafeRuntimeConfigurationError(
             "The tracing safety guard could not verify the runtime."
         ) from None
-    if (
+    if unsafe_console_mode:
+        raise UnsafeRuntimeConfigurationError(
+            "Programmatic tracing and debug callbacks are forbidden for the "
+            "financial document reviewer."
+        )
+
+    tracing_or_callback_is_active = (
         context_is_active
         or tracing_active
         or callback_is_active
         or hook_is_active
-        or unsafe_console_mode
-    ):
+    )
+    if not tracing_or_callback_is_active:
+        return
+
+    permit = _SYNTHETIC_EVALUATION_TRACE_PERMIT.get()
+    parent = context.get("parent")
+    parent_matches_permit = parent is None or (
+        permit is not None and _authorized_langsmith_parent(parent, permit)
+    )
+    try:
+        client_is_still_safe = (
+            permit is not None
+            and permit.active
+            and permit.runtime._client_is_safe(permit.client) is True
+        )
+    except Exception:
+        client_is_still_safe = False
+    permit_matches_context = (
+        permit is not None
+        and permit.active
+        and client_is_still_safe
+        and context.get("enabled") is True
+        and context.get("client") is permit.client
+        and context.get("project_name") == permit.project_name
+        and permit.project_name == SYNTHETIC_EVALUATION_LANGSMITH_PROJECT
+        and parent_matches_permit
+        and context.get("distributed_parent_id") is None
+        and context.get("replicas") == []
+        and (
+            (context.get("tags") is None and context.get("metadata") is None)
+            if parent is None
+            else (
+                context.get("tags") == parent.tags
+                and context.get("metadata") == parent.metadata
+            )
+        )
+        and not callback_is_active
+        and not hook_is_active
+        and tracing_active is True
+    )
+    if not permit_matches_context:
         raise UnsafeRuntimeConfigurationError(
             "Programmatic tracing and debug callbacks are forbidden for the "
             "financial document reviewer."
@@ -313,6 +468,7 @@ __all__ = [
     "DEFAULT_ALLOWED_MODELS",
     "LocalModelSettings",
     "LocalOnlyModelConfig",
+    "SYNTHETIC_EVALUATION_LANGSMITH_PROJECT",
     "TRACING_ENVIRONMENT_VARIABLES",
     "UnsafeRuntimeConfigurationError",
     "ensure_cloud_tracing_disabled",
