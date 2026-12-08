@@ -537,6 +537,7 @@ class OllamaModel:
 
 # Concise role-based alias used by workflow composition code.
 OllamaExtractionModel = OllamaModel
+OllamaProvider = OllamaModel
 
 APPROVED_PROVIDER_TYPES: frozenset[type] = frozenset({OllamaModel})
 
@@ -551,4 +552,5 @@ __all__ = [
     "LocalModelUnavailableError",
     "OllamaExtractionModel",
     "OllamaModel",
+    "OllamaProvider",
 ]

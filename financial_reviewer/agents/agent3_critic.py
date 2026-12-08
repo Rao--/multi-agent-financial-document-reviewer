@@ -36,6 +36,7 @@ from financial_reviewer.agents.agent2_verification import (
 )
 from financial_reviewer.foundation.schemas import DocumentType, StrictModel
 from financial_reviewer.local.model import (
+    APPROVED_PROVIDER_TYPES,
     LocalModelError,
     OllamaModel,
     _capture_local_model_usage,
@@ -340,7 +341,7 @@ class OllamaCriticDecisionModel:
     def __init__(self, model: OllamaModel) -> None:
         """Require the repository's immutable loopback-only Ollama adapter."""
 
-        if type(model) is not OllamaModel:
+        if type(model) not in APPROVED_PROVIDER_TYPES:
             raise TypeError("Critic Agent requires the approved local Ollama adapter")
         self._model = model
 

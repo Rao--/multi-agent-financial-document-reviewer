@@ -48,6 +48,7 @@ from financial_reviewer.foundation.schemas import (
     ValidatedExtraction,
 )
 from financial_reviewer.local.model import (
+    APPROVED_PROVIDER_TYPES,
     LocalModelError,
     OllamaModel,
     _capture_local_model_usage,
@@ -460,7 +461,7 @@ class OllamaIncomeToolDecisionModel:
     def __init__(self, model: OllamaModel) -> None:
         """Require the repository's sealed loopback-only Ollama transport."""
 
-        if type(model) is not OllamaModel:
+        if type(model) not in APPROVED_PROVIDER_TYPES:
             raise TypeError("Agent 2 requires the approved local Ollama model adapter")
         self._model = model
 

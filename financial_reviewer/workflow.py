@@ -57,7 +57,7 @@ from financial_reviewer.foundation.config import (
 from financial_reviewer.foundation.intake import DocumentSubmission, IntakeError, SecureIntake
 from financial_reviewer.agents.agent2_verification import EvidenceLinkedFinding
 from financial_reviewer.agents.agent3_critic import CriticDecision
-from financial_reviewer.local.model import OllamaModel
+from financial_reviewer.local.model import APPROVED_PROVIDER_TYPES, OllamaModel
 from financial_reviewer.local.observability import (
     AuditRecord,
     AuditWriteError,
@@ -1238,7 +1238,7 @@ class DocumentExtractionReviewer:
             raise TypeError("Milestone 1 requires the PII-safe structured logger.")
         if intake is not None and type(intake) is not SecureIntake:
             raise TypeError("Milestone 1 requires the secure local intake boundary.")
-        if model is not None and type(model) is not OllamaModel:
+        if model is not None and type(model) not in APPROVED_PROVIDER_TYPES:
             raise TypeError("Milestone 1 requires the loopback-only Ollama adapter.")
         if model is not None and model.settings != settings:
             raise UnsafeRuntimeConfigurationError(
