@@ -157,6 +157,19 @@ class LocalModel(Protocol):
         """Return one local JSON decision constrained by ``response_schema``."""
 
 
+@runtime_checkable
+class InferenceProvider(Protocol):
+    """Transport for one caller-owned structured request; agents own the prompt."""
+
+    def generate_structured(
+        self,
+        task_name: str,
+        prompt: str,
+        response_schema: dict[str, Any],
+    ) -> str:
+        """Return one JSON decision constrained by ``response_schema``."""
+
+
 class OllamaModel:
     """Call Ollama over an explicitly validated loopback HTTP origin.
 
@@ -525,8 +538,12 @@ class OllamaModel:
 # Concise role-based alias used by workflow composition code.
 OllamaExtractionModel = OllamaModel
 
+APPROVED_PROVIDER_TYPES: frozenset[type] = frozenset({OllamaModel})
+
 
 __all__ = [
+    "APPROVED_PROVIDER_TYPES",
+    "InferenceProvider",
     "LocalModel",
     "LocalModelError",
     "LocalModelInputError",

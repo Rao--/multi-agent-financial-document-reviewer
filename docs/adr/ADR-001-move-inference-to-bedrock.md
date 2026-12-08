@@ -111,11 +111,21 @@ Reverse when a contract or regulation requires on-premises or air-gapped inferen
 Then use the on-prem deployment profile: the same code, a self-hosted open-weight
 model (vLLM, TGI or NVIDIA NIM), no internet egress, signed weights and the same eval gate.
 
-## 9. Open items
+## 9. Phase 1 design decisions
+
+| # | Question | Decision |
+|---|---|---|
+| D-1 | Which methods does `InferenceProvider` expose? | `generate_structured` only. Agent 1 is deterministic and calls no model. Nothing in production calls `extract`. |
+| D-2 | How is `response_schema` enforced on Bedrock? | Converse forced tool use: the response schema is the tool's input schema, and tool choice names that tool. Code validation still runs on every output. |
+| D-3 | Duplicate JSON keys in Bedrock responses | Rejected by a `before-parse` guard on the raw body (`financial_reviewer/local/bedrock_guard.py`). botocore's JSON parser keeps the last duplicate silently, so the guard is required. |
+| D-4 | What may Bedrock calls record in telemetry? | Input and output token counts, caller task name (closed set), attempt number, model ID (allowlisted profile) and stop reason. No prompt, document text, model output or extracted values. |
+| D-5 | Which Claude Haiku version is on the allowlist? | No default. Startup requires an explicit model ID in configuration. The version is chosen in Phase 3 from eval results (O-1). |
+
+## 10. Open items
 
 | ID | Item |
 |---|---|
-| O-1 | Claude Haiku version (decided in Phase 3 from eval results). |
+| O-1 | Claude Haiku version: no default (D-5). The version is chosen in Phase 3 from eval results. |
 | O-2 | Same model for Agent 2 and Agent 3, or different models. |
 | O-3 | Invocation log retention period and log destination (CloudWatch Logs, S3 or both). |
 | O-4 | Monthly AWS budget. |
@@ -123,7 +133,7 @@ model (vLLM, TGI or NVIDIA NIM), no internet egress, signed weights and the same
 | O-6 | Is the US geography boundary acceptable, or must inference stay in one region? If one region is required: Claude Haiku 4.5 on the `bedrock-mantle` endpoint supports in-region calls in `us-east-1`, but only through the Messages API (not Converse), so it needs a second adapter. Claude Haiku 5.5 has no in-region option in `us-east-1`. (Checked against the AWS model cards, Dec 3, 2026.) |
 | O-7 | Do any SCPs in the target account deny `us-east-2` or `us-west-2`? |
 
-## 10. References
+## 11. References
 
 - [Claude Haiku 5.5 model card, Amazon Bedrock](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-anthropic-claude-haiku-5-5.html)
 - [Claude Haiku 4.5 model card, Amazon Bedrock](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-anthropic-claude-haiku-4-5.html)
