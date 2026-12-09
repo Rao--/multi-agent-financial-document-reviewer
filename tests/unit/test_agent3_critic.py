@@ -32,7 +32,7 @@ from financial_reviewer.agents.agent3_critic import (
     IncomeReviewCriticAgent,
     InvalidCriticDecisionError,
     InvalidCriticDecisionReason,
-    OllamaCriticDecisionModel,
+    ProviderCriticDecisionModel,
 )
 from financial_reviewer.foundation.config import LocalModelSettings
 from financial_reviewer.foundation.schemas import DocumentType
@@ -601,7 +601,7 @@ def test_critic_attempt_projects_ollama_counts_but_not_envelope_content(
     sink, root, critic_parent = _critic_trace()
 
     result = IncomeReviewCriticAgent(
-        OllamaCriticDecisionModel(OllamaModel(LocalModelSettings()))
+        ProviderCriticDecisionModel(OllamaModel(LocalModelSettings()))
     ).critique_with_trace_parent(
         _request(VerificationStatus.CONSISTENT),
         trace_parent=critic_parent,
@@ -674,7 +674,7 @@ def test_ollama_adapter_uses_distinct_safe_initial_and_repair_prompts(
         )
 
     monkeypatch.setattr(OllamaModel, "generate_structured", generate_structured)
-    adapter = OllamaCriticDecisionModel(OllamaModel(LocalModelSettings()))
+    adapter = ProviderCriticDecisionModel(OllamaModel(LocalModelSettings()))
     request = _request(VerificationStatus.CONSISTENT)
 
     initial = adapter.decide(
@@ -731,7 +731,7 @@ def test_ollama_adapter_rejects_duplicate_keys_without_echoing_output(
         )
 
     monkeypatch.setattr(OllamaModel, "generate_structured", generate_structured)
-    adapter = OllamaCriticDecisionModel(OllamaModel(LocalModelSettings()))
+    adapter = ProviderCriticDecisionModel(OllamaModel(LocalModelSettings()))
     context = CriticDecisionContext(
         request=_request(VerificationStatus.CONSISTENT),
         attempt_number=1,
@@ -757,7 +757,7 @@ def test_ollama_critic_adapter_rejects_unapproved_transport() -> None:
             return "{}"
 
     with pytest.raises(TypeError):
-        OllamaCriticDecisionModel(UnapprovedTransport())  # type: ignore[arg-type]
+        ProviderCriticDecisionModel(UnapprovedTransport())  # type: ignore[arg-type]
 
 
 def test_critic_reports_whether_it_uses_the_approved_local_adapter() -> None:
@@ -774,8 +774,8 @@ def test_critic_reports_whether_it_uses_the_approved_local_adapter() -> None:
         )
     )
     local = IncomeReviewCriticAgent(
-        OllamaCriticDecisionModel(OllamaModel(LocalModelSettings()))
+        ProviderCriticDecisionModel(OllamaModel(LocalModelSettings()))
     )
 
-    assert scripted.uses_approved_local_adapter is False
-    assert local.uses_approved_local_adapter is True
+    assert scripted.uses_approved_provider is False
+    assert local.uses_approved_provider is True

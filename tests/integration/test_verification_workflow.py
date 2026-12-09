@@ -16,7 +16,7 @@ from financial_reviewer.agents.agent2_verification import (
     InvalidToolDecisionReason,
     MAX_VERIFICATION_MODEL_DECISIONS,
     MAX_VERIFICATION_TOOL_CALLS,
-    OllamaIncomeToolDecisionModel,
+    ProviderToolDecisionModel,
     VerificationDecisionContext,
     VerificationFailureCode,
     VerificationReason,
@@ -34,7 +34,7 @@ from financial_reviewer.agents.agent3_critic import (
     CriticStatus,
     InvalidCriticDecisionError,
     InvalidCriticDecisionReason,
-    OllamaCriticDecisionModel,
+    ProviderCriticDecisionModel,
 )
 from financial_reviewer.foundation.handoffs import (
     CrossDocumentIdentityGate,
@@ -112,13 +112,13 @@ def _install_happy_decisions(
     contexts: list[VerificationDecisionContext] = []
 
     def decide(
-        _adapter: OllamaIncomeToolDecisionModel,
+        _adapter: ProviderToolDecisionModel,
         context: VerificationDecisionContext,
     ) -> VerificationToolDecision:
         contexts.append(context)
         return _next_happy_decision(context)
 
-    monkeypatch.setattr(OllamaIncomeToolDecisionModel, "decide", decide)
+    monkeypatch.setattr(ProviderToolDecisionModel, "decide", decide)
     return contexts
 
 
@@ -173,7 +173,7 @@ def _install_compatible_critic_decisions(
     contexts: list[CriticDecisionContext] = []
 
     def decide(
-        _adapter: OllamaCriticDecisionModel,
+        _adapter: ProviderCriticDecisionModel,
         context: CriticDecisionContext,
     ) -> CriticDecision:
         contexts.append(context)
@@ -197,7 +197,7 @@ def _install_compatible_critic_decisions(
         }
         return decisions[context.request.verification_status]
 
-    monkeypatch.setattr(OllamaCriticDecisionModel, "decide", decide)
+    monkeypatch.setattr(ProviderCriticDecisionModel, "decide", decide)
     return contexts
 
 
@@ -534,7 +534,7 @@ def test_agent2_invalid_decision_retries_in_subgraph_then_releases(
     contexts: list[VerificationDecisionContext] = []
 
     def decide(
-        _adapter: OllamaIncomeToolDecisionModel,
+        _adapter: ProviderToolDecisionModel,
         context: VerificationDecisionContext,
     ) -> VerificationToolDecision:
         contexts.append(context)
@@ -544,7 +544,7 @@ def test_agent2_invalid_decision_retries_in_subgraph_then_releases(
             )
         return _next_happy_decision(context)
 
-    monkeypatch.setattr(OllamaIncomeToolDecisionModel, "decide", decide)
+    monkeypatch.setattr(ProviderToolDecisionModel, "decide", decide)
     critic_contexts = _install_compatible_critic_decisions(monkeypatch)
     runtime = tmp_path / "agent2_graph_repair"
     orchestrator = IncomeReviewOrchestrator.local(runtime)
@@ -584,7 +584,7 @@ def test_agent2_second_invalid_decision_fails_before_critic(
     model_calls = 0
 
     def reject(
-        _adapter: OllamaIncomeToolDecisionModel,
+        _adapter: ProviderToolDecisionModel,
         _context: VerificationDecisionContext,
     ) -> VerificationToolDecision:
         nonlocal model_calls
@@ -593,7 +593,7 @@ def test_agent2_second_invalid_decision_fails_before_critic(
             InvalidToolDecisionReason.SCHEMA_VIOLATION
         )
 
-    monkeypatch.setattr(OllamaIncomeToolDecisionModel, "decide", reject)
+    monkeypatch.setattr(ProviderToolDecisionModel, "decide", reject)
     critic_contexts = _install_compatible_critic_decisions(monkeypatch)
     orchestrator = IncomeReviewOrchestrator.local(
         tmp_path / "agent2_graph_repair_exhausted"
@@ -625,7 +625,7 @@ def test_agent2_rejected_tool_call_recovers_within_four_call_ceiling(
     contexts: list[VerificationDecisionContext] = []
 
     def decide(
-        _adapter: OllamaIncomeToolDecisionModel,
+        _adapter: ProviderToolDecisionModel,
         context: VerificationDecisionContext,
     ) -> VerificationToolDecision:
         contexts.append(context)
@@ -642,7 +642,7 @@ def test_agent2_rejected_tool_call_recovers_within_four_call_ceiling(
             )
         return _next_happy_decision(context)
 
-    monkeypatch.setattr(OllamaIncomeToolDecisionModel, "decide", decide)
+    monkeypatch.setattr(ProviderToolDecisionModel, "decide", decide)
     critic_contexts = _install_compatible_critic_decisions(monkeypatch)
     orchestrator = IncomeReviewOrchestrator.local(
         tmp_path / "agent2_graph_tool_repair"
@@ -672,7 +672,7 @@ def test_agent2_tool_call_ceiling_fails_before_critic(
     model_calls = 0
 
     def repeat_paystub_normalization(
-        _adapter: OllamaIncomeToolDecisionModel,
+        _adapter: ProviderToolDecisionModel,
         context: VerificationDecisionContext,
     ) -> VerificationToolDecision:
         nonlocal model_calls
@@ -689,7 +689,7 @@ def test_agent2_tool_call_ceiling_fails_before_critic(
         )
 
     monkeypatch.setattr(
-        OllamaIncomeToolDecisionModel,
+        ProviderToolDecisionModel,
         "decide",
         repeat_paystub_normalization,
     )
@@ -799,14 +799,14 @@ def test_agent2_operational_failure_is_preserved_and_fails_closed(
     model_calls = 0
 
     def fail_decision(
-        _adapter: OllamaIncomeToolDecisionModel,
+        _adapter: ProviderToolDecisionModel,
         _context: VerificationDecisionContext,
     ) -> VerificationToolDecision:
         nonlocal model_calls
         model_calls += 1
         raise RuntimeError("sanitized test failure")
 
-    monkeypatch.setattr(OllamaIncomeToolDecisionModel, "decide", fail_decision)
+    monkeypatch.setattr(ProviderToolDecisionModel, "decide", fail_decision)
     critic_contexts = _install_compatible_critic_decisions(monkeypatch)
     trace_sink = _CapturingTraceSink()
     orchestrator = IncomeReviewOrchestrator.local(
@@ -1051,7 +1051,7 @@ def test_invalid_critic_output_gets_one_repair_before_release(
     critic_contexts: list[CriticDecisionContext] = []
 
     def decide(
-        _adapter: OllamaCriticDecisionModel,
+        _adapter: ProviderCriticDecisionModel,
         context: CriticDecisionContext,
     ) -> CriticDecision:
         critic_contexts.append(context)
@@ -1064,7 +1064,7 @@ def test_invalid_critic_output_gets_one_repair_before_release(
             reason_code=CriticReasonCode.EVIDENCE_CONSISTENT,
         )
 
-    monkeypatch.setattr(OllamaCriticDecisionModel, "decide", decide)
+    monkeypatch.setattr(ProviderCriticDecisionModel, "decide", decide)
     orchestrator = IncomeReviewOrchestrator.local(tmp_path / "critic_repair")
 
     outcome = orchestrator.review(_bundle(synthetic_pay_stub_text, synthetic_w2_text))
@@ -1091,7 +1091,7 @@ def test_repeated_critic_contradiction_routes_to_human_review(
     critic_contexts: list[CriticDecisionContext] = []
 
     def contradict(
-        _adapter: OllamaCriticDecisionModel,
+        _adapter: ProviderCriticDecisionModel,
         context: CriticDecisionContext,
     ) -> CriticDecision:
         critic_contexts.append(context)
@@ -1100,7 +1100,7 @@ def test_repeated_critic_contradiction_routes_to_human_review(
             reason_code=CriticReasonCode.INCOME_INCONSISTENT,
         )
 
-    monkeypatch.setattr(OllamaCriticDecisionModel, "decide", contradict)
+    monkeypatch.setattr(ProviderCriticDecisionModel, "decide", contradict)
     orchestrator = IncomeReviewOrchestrator.local(tmp_path / "critic_exhausted")
 
     outcome = orchestrator.review(_bundle(synthetic_pay_stub_text, synthetic_w2_text))
@@ -1129,13 +1129,13 @@ def test_critic_operational_failure_routes_to_human_without_repair(
     private_sentinel = "PRIVATE-CRITIC-TRANSPORT-DETAIL"
 
     def fail_decision(
-        _adapter: OllamaCriticDecisionModel,
+        _adapter: ProviderCriticDecisionModel,
         context: CriticDecisionContext,
     ) -> CriticDecision:
         critic_contexts.append(context)
         raise RuntimeError(private_sentinel)
 
-    monkeypatch.setattr(OllamaCriticDecisionModel, "decide", fail_decision)
+    monkeypatch.setattr(ProviderCriticDecisionModel, "decide", fail_decision)
     runtime = tmp_path / "critic_operational_failure"
     trace_sink = _CapturingTraceSink()
     orchestrator = IncomeReviewOrchestrator.local(

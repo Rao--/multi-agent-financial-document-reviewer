@@ -79,7 +79,7 @@ AGENT2_GRAPH_RECURSION_LIMIT = 20
 # No business tolerance is invented for the first synthetic increment.
 COMPARISON_POLICY_ID = "synthetic_exact_v1"
 AGENT2_DECISION_PROMPT_VERSION = "agent2-tool-selection-v2"
-_OLLAMA_TASK_NAME = "agent2_income_verification"
+_INCOME_TOOL_TASK_NAME = "agent2_income_verification"
 _CENT = Decimal("0.01")
 _PERCENT = Decimal("0.01")
 
@@ -368,7 +368,7 @@ class VerificationToolDecision(StrictModel):
 
 @runtime_checkable
 class ToolDecisionModel(Protocol):
-    """Injected boundary implemented by local Ollama during integration."""
+    """Injected boundary implemented by an approved inference provider."""
 
     def decide(self, context: VerificationDecisionContext) -> VerificationToolDecision:
         """Return one structured tool call or COMPLETE decision."""
@@ -448,7 +448,7 @@ class _ModelDecisionEnvelope(StrictModel):
     decision: _ModelDecision
 
 
-class OllamaIncomeToolDecisionModel:
+class ProviderToolDecisionModel:
     """Translate safe Agent 2 state into one local Qwen tool decision.
 
     This adapter owns the Agent 2 prompt and response parsing. It cannot execute
@@ -462,7 +462,7 @@ class OllamaIncomeToolDecisionModel:
         """Require the repository's sealed loopback-only Ollama transport."""
 
         if type(model) not in APPROVED_PROVIDER_TYPES:
-            raise TypeError("Agent 2 requires the approved local Ollama model adapter")
+            raise TypeError("Agent 2 requires an approved inference provider")
         self._model = model
 
     def decide(self, context: VerificationDecisionContext) -> VerificationToolDecision:
@@ -480,7 +480,7 @@ class OllamaIncomeToolDecisionModel:
         prompt = self._build_prompt(safe_context)
         try:
             raw_output = self._model.generate_structured(
-                _OLLAMA_TASK_NAME,
+                _INCOME_TOOL_TASK_NAME,
                 prompt,
                 _ModelDecisionEnvelope.model_json_schema(),
             )
@@ -783,15 +783,15 @@ class IncomeVerificationAgent:
         self._graph = self._build_graph()
 
     @property
-    def uses_approved_local_adapter(self) -> bool:
-        """Report whether production orchestration is bound to local Ollama.
+    def uses_approved_provider(self) -> bool:
+        """Report whether production orchestration is bound to an approved inference provider.
 
         Standalone unit tests may inject a scripted decision model. The public
         multi-agent orchestrator rejects that test seam and accepts only the
-        sealed loopback ``OllamaIncomeToolDecisionModel`` adapter.
+        sealed ``ProviderToolDecisionModel`` adapter.
         """
 
-        return type(self._decision_model) is OllamaIncomeToolDecisionModel
+        return type(self._decision_model) is ProviderToolDecisionModel
 
     @property
     def workflow_node_names(self) -> tuple[str, ...]:
@@ -2104,7 +2104,7 @@ __all__ = [
     "MAX_INVALID_DECISIONS",
     "MAX_VERIFICATION_MODEL_DECISIONS",
     "MAX_VERIFICATION_TOOL_CALLS",
-    "OllamaIncomeToolDecisionModel",
+    "ProviderToolDecisionModel",
     "ToolDecisionModel",
     "VerificationDecisionContext",
     "VerificationFailureCode",

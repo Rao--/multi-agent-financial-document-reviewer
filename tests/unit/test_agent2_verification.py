@@ -23,7 +23,7 @@ from financial_reviewer.agents.agent2_verification import (
     InvalidToolDecisionReason,
     MAX_VERIFICATION_MODEL_DECISIONS,
     MAX_VERIFICATION_TOOL_CALLS,
-    OllamaIncomeToolDecisionModel,
+    ProviderToolDecisionModel,
     TransformationRule,
     VerificationDecisionContext,
     VerificationFailureCode,
@@ -675,7 +675,7 @@ def test_agent2_ollama_adapter_drives_full_tool_loop_without_financial_values(
         return _decision_from_safe_prompt(prompt)
 
     monkeypatch.setattr(OllamaModel, "generate_structured", generate_structured)
-    adapter = OllamaIncomeToolDecisionModel(OllamaModel(LocalModelSettings()))
+    adapter = ProviderToolDecisionModel(OllamaModel(LocalModelSettings()))
 
     result = IncomeVerificationAgent(adapter).verify(_request())
 
@@ -710,7 +710,7 @@ def test_agent2_retries_one_invalid_ollama_decision(
         return _decision_from_safe_prompt(prompt)
 
     monkeypatch.setattr(OllamaModel, "generate_structured", generate_structured)
-    adapter = OllamaIncomeToolDecisionModel(OllamaModel(LocalModelSettings()))
+    adapter = ProviderToolDecisionModel(OllamaModel(LocalModelSettings()))
 
     result = IncomeVerificationAgent(adapter).verify(_request())
 
@@ -738,7 +738,7 @@ def test_ollama_adapter_rejects_duplicate_decision_keys_without_echoing_output(
         )
 
     monkeypatch.setattr(OllamaModel, "generate_structured", generate_structured)
-    adapter = OllamaIncomeToolDecisionModel(OllamaModel(LocalModelSettings()))
+    adapter = ProviderToolDecisionModel(OllamaModel(LocalModelSettings()))
     context = IncomeVerificationAgent._decision_context(_request(), {}, [], 0)
 
     with pytest.raises(InvalidToolDecisionError) as captured:
@@ -760,7 +760,7 @@ def test_agent2_ollama_adapter_rejects_unapproved_transport() -> None:
             return "{}"
 
     with pytest.raises(TypeError):
-        OllamaIncomeToolDecisionModel(UnapprovedTransport())  # type: ignore[arg-type]
+        ProviderToolDecisionModel(UnapprovedTransport())  # type: ignore[arg-type]
 
 
 def test_ollama_adapter_reports_only_safe_argument_shape_on_schema_violation(
@@ -783,7 +783,7 @@ def test_ollama_adapter_reports_only_safe_argument_shape_on_schema_violation(
         )
 
     monkeypatch.setattr(OllamaModel, "generate_structured", generate_structured)
-    adapter = OllamaIncomeToolDecisionModel(OllamaModel(LocalModelSettings()))
+    adapter = ProviderToolDecisionModel(OllamaModel(LocalModelSettings()))
     context = IncomeVerificationAgent._decision_context(_request(), {}, [], 0)
 
     with pytest.raises(InvalidToolDecisionError) as captured:
@@ -1237,7 +1237,7 @@ def test_prompt_progress_tracks_sources_and_only_successful_comparisons(
     context = context.model_copy(update={
         "normalized_income": normalized, "observations": tuple(observations),
     })
-    prompt = OllamaIncomeToolDecisionModel._build_prompt(context)
+    prompt = ProviderToolDecisionModel._build_prompt(context)
     pending_json = prompt.split("Sources still requiring normalization: ", 1)[1].split("\n", 1)[0]
     pending = json.loads(pending_json)
     assert [item["evidence_ref"] for item in pending] == [

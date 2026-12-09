@@ -32,7 +32,7 @@ from financial_reviewer.agents.agent2_verification import (
     MAX_INVALID_DECISIONS,
     MAX_VERIFICATION_MODEL_DECISIONS,
     MAX_VERIFICATION_TOOL_CALLS,
-    OllamaIncomeToolDecisionModel,
+    ProviderToolDecisionModel,
     VerificationDecisionContext,
     VerificationStatus,
     VerificationToolDecision,
@@ -45,7 +45,7 @@ from financial_reviewer.agents.agent3_critic import (
     CriticReasonCode,
     MAX_CRITIC_MODEL_ATTEMPTS,
     MAX_CRITIC_REPAIR_ATTEMPTS,
-    OllamaCriticDecisionModel,
+    ProviderCriticDecisionModel,
 )
 from financial_reviewer.evals.pilot_dataset import (
     DEFAULT_TASK4_CANDIDATE_PATH,
@@ -255,7 +255,7 @@ _INVALID_MODEL_TRACE_REASONS: Final = frozenset(
 )
 _SCRIPTED_DECISION_LOCK: Final = RLock()
 _ACTIVE_SCRIPTED_ADAPTERS: ContextVar[
-    tuple[OllamaIncomeToolDecisionModel, OllamaCriticDecisionModel] | None
+    tuple[ProviderToolDecisionModel, ProviderCriticDecisionModel] | None
 ] = ContextVar("task5_active_scripted_adapters", default=None)
 
 
@@ -482,7 +482,7 @@ def _load_task5_pilot_case_from_path(
 
 
 def _next_scripted_agent2_decision(
-    _adapter: OllamaIncomeToolDecisionModel,
+    _adapter: ProviderToolDecisionModel,
     context: VerificationDecisionContext,
 ) -> VerificationToolDecision:
     """Select the next valid tool from only the agent's existing safe context."""
@@ -532,7 +532,7 @@ def _next_scripted_agent2_decision(
 
 
 def _scripted_critic_decision(
-    _adapter: OllamaCriticDecisionModel,
+    _adapter: ProviderCriticDecisionModel,
     context: CriticDecisionContext,
 ) -> CriticDecision:
     """Return the policy-compatible critic decision for the observed status."""
@@ -569,8 +569,8 @@ def _scripted_critic_decision(
 
 @contextmanager
 def _scripted_model_boundaries(
-    agent2_adapter: OllamaIncomeToolDecisionModel,
-    critic_adapter: OllamaCriticDecisionModel,
+    agent2_adapter: ProviderToolDecisionModel,
+    critic_adapter: ProviderCriticDecisionModel,
 ) -> Iterator[None]:
     """Virtualize only the two selected adapters in the active eval context.
 
@@ -581,17 +581,17 @@ def _scripted_model_boundaries(
     """
 
     if (
-        type(agent2_adapter) is not OllamaIncomeToolDecisionModel
-        or type(critic_adapter) is not OllamaCriticDecisionModel
+        type(agent2_adapter) is not ProviderToolDecisionModel
+        or type(critic_adapter) is not ProviderCriticDecisionModel
     ):
         raise Task5PilotTargetError("execution_failed")
 
     with _SCRIPTED_DECISION_LOCK:
-        original_agent2_decide = OllamaIncomeToolDecisionModel.decide
-        original_critic_decide = OllamaCriticDecisionModel.decide
+        original_agent2_decide = ProviderToolDecisionModel.decide
+        original_critic_decide = ProviderCriticDecisionModel.decide
 
         def route_agent2(
-            adapter: OllamaIncomeToolDecisionModel,
+            adapter: ProviderToolDecisionModel,
             context: VerificationDecisionContext,
         ) -> VerificationToolDecision:
             active = _ACTIVE_SCRIPTED_ADAPTERS.get()
@@ -600,7 +600,7 @@ def _scripted_model_boundaries(
             return original_agent2_decide(adapter, context)
 
         def route_critic(
-            adapter: OllamaCriticDecisionModel,
+            adapter: ProviderCriticDecisionModel,
             context: CriticDecisionContext,
         ) -> CriticDecision:
             active = _ACTIVE_SCRIPTED_ADAPTERS.get()
@@ -613,11 +613,11 @@ def _scripted_model_boundaries(
         )
         try:
             with patch.object(
-                OllamaIncomeToolDecisionModel,
+                ProviderToolDecisionModel,
                 "decide",
                 route_agent2,
             ), patch.object(
-                OllamaCriticDecisionModel,
+                ProviderCriticDecisionModel,
                 "decide",
                 route_critic,
             ):

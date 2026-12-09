@@ -327,13 +327,13 @@ class _CriticAttemptUsageRecorder:
 
 @runtime_checkable
 class CriticDecisionModel(Protocol):
-    """Injected decision boundary implemented by local Ollama in production."""
+    """Injected decision boundary implemented by an approved inference provider."""
 
     def decide(self, context: CriticDecisionContext) -> CriticDecision:
         """Return one structured initial or repaired critic recommendation."""
 
 
-class OllamaCriticDecisionModel:
+class ProviderCriticDecisionModel:
     """Translate safe critic context into one local structured decision."""
 
     __slots__ = ("_model",)
@@ -342,7 +342,7 @@ class OllamaCriticDecisionModel:
         """Require the repository's immutable loopback-only Ollama adapter."""
 
         if type(model) not in APPROVED_PROVIDER_TYPES:
-            raise TypeError("Critic Agent requires the approved local Ollama adapter")
+            raise TypeError("Critic Agent requires an approved inference provider")
         self._model = model
 
     def decide(self, context: CriticDecisionContext) -> CriticDecision:
@@ -487,10 +487,10 @@ class IncomeReviewCriticAgent:
         self._decision_model = decision_model
 
     @property
-    def uses_approved_local_adapter(self) -> bool:
-        """Report whether production is bound to sealed local Ollama."""
+    def uses_approved_provider(self) -> bool:
+        """Report whether production is bound to an approved inference provider."""
 
-        return type(self._decision_model) is OllamaCriticDecisionModel
+        return type(self._decision_model) is ProviderCriticDecisionModel
 
     def critique(self, request: CriticReviewRequest) -> CriticResult:
         """Run without tracing while preserving the established public boundary."""
@@ -705,5 +705,5 @@ __all__ = [
     "IncomeReviewCriticAgent",
     "InvalidCriticDecisionError",
     "InvalidCriticDecisionReason",
-    "OllamaCriticDecisionModel",
+    "ProviderCriticDecisionModel",
 ]

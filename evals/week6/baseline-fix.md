@@ -12,7 +12,7 @@ succeeded. All three trials completed the full workflow. These experiments used
 the real local qwen2.5:3b model and synthetic fixtures, with no production edits.
 
 The applied correction is agent2-tool-selection-v2 in
-OllamaIncomeToolDecisionModel._build_prompt. It derives pending sources by matching
+ProviderToolDecisionModel._build_prompt. It derives pending sources by matching
 evidence_ref to source_evidence_ref and identifies a comparison only when its
 observation is succeeded and its tool is compare_income_sources. The summary
 contains only the same amount-free descriptors already present in context.

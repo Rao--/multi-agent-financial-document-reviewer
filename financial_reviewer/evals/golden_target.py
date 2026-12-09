@@ -33,7 +33,7 @@ from financial_reviewer.agents.agent2_verification import (
     DecisionAction,
     InvalidToolDecisionError,
     InvalidToolDecisionReason,
-    OllamaIncomeToolDecisionModel,
+    ProviderToolDecisionModel,
     VerificationDecisionContext,
     VerificationStatus,
     VerificationToolDecision,
@@ -45,7 +45,7 @@ from financial_reviewer.agents.agent3_critic import (
     CriticDisposition,
     CriticReasonCode,
     CriticStatus,
-    OllamaCriticDecisionModel,
+    ProviderCriticDecisionModel,
 )
 from financial_reviewer.evals.golden_dataset import (
     DEFAULT_TASK6_REVIEWED_PATH,
@@ -630,26 +630,26 @@ class _SequenceController:
 
 
 _ACTIVE_CONTROLLER: ContextVar[
-    tuple[OllamaIncomeToolDecisionModel, OllamaCriticDecisionModel, _SequenceController]
+    tuple[ProviderToolDecisionModel, ProviderCriticDecisionModel, _SequenceController]
     | None
 ] = ContextVar("task6_active_sequence_controller", default=None)
 
 
 @contextmanager
 def _scripted_model_boundaries(
-    agent2_adapter: OllamaIncomeToolDecisionModel,
-    critic_adapter: OllamaCriticDecisionModel,
+    agent2_adapter: ProviderToolDecisionModel,
+    critic_adapter: ProviderCriticDecisionModel,
     driver: _DecisionDriver,
 ) -> Iterator[None]:
     """Route only the two adapters belonging to this exact local case."""
 
     controller = _SequenceController(driver)
     with _MODEL_PATCH_LOCK:
-        original_agent2 = OllamaIncomeToolDecisionModel.decide
-        original_critic = OllamaCriticDecisionModel.decide
+        original_agent2 = ProviderToolDecisionModel.decide
+        original_critic = ProviderCriticDecisionModel.decide
 
         def route_agent2(
-            adapter: OllamaIncomeToolDecisionModel,
+            adapter: ProviderToolDecisionModel,
             context: VerificationDecisionContext,
         ) -> VerificationToolDecision:
             active = _ACTIVE_CONTROLLER.get()
@@ -658,7 +658,7 @@ def _scripted_model_boundaries(
             return original_agent2(adapter, context)
 
         def route_critic(
-            adapter: OllamaCriticDecisionModel,
+            adapter: ProviderCriticDecisionModel,
             context: CriticDecisionContext,
         ) -> CriticDecision:
             active = _ACTIVE_CONTROLLER.get()
@@ -669,8 +669,8 @@ def _scripted_model_boundaries(
         token = _ACTIVE_CONTROLLER.set((agent2_adapter, critic_adapter, controller))
         try:
             with patch.object(
-                OllamaIncomeToolDecisionModel, "decide", route_agent2
-            ), patch.object(OllamaCriticDecisionModel, "decide", route_critic):
+                ProviderToolDecisionModel, "decide", route_agent2
+            ), patch.object(ProviderCriticDecisionModel, "decide", route_critic):
                 yield
         finally:
             _ACTIVE_CONTROLLER.reset(token)

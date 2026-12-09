@@ -38,7 +38,7 @@ from financial_reviewer.agents.agent2_verification import (
     IncomeVerificationAgent,
     IncomeVerificationRequest,
     IncomeVerificationResult,
-    OllamaIncomeToolDecisionModel,
+    ProviderToolDecisionModel,
     VerificationFailureCode,
     VerificationStatus,
 )
@@ -52,7 +52,7 @@ from financial_reviewer.agents.agent3_critic import (
     CriticReviewRequest,
     CriticStatus,
     IncomeReviewCriticAgent,
-    OllamaCriticDecisionModel,
+    ProviderCriticDecisionModel,
 )
 from financial_reviewer.foundation.config import (
     LocalModelSettings,
@@ -1180,12 +1180,12 @@ class IncomeReviewOrchestrator:
             raise TypeError("income review requires the approved Extractor Agent facade")
         if type(verification_agent) is not IncomeVerificationAgent:
             raise TypeError("income review requires the approved Verification Agent")
-        if not verification_agent.uses_approved_local_adapter:
-            raise TypeError("income review requires the local Ollama decision adapter")
+        if not verification_agent.uses_approved_provider:
+            raise TypeError("income review requires the provider decision adapter")
         if type(critic_agent) is not IncomeReviewCriticAgent:
             raise TypeError("income review requires the approved Critic Agent")
-        if not critic_agent.uses_approved_local_adapter:
-            raise TypeError("income review requires the local Ollama Critic adapter")
+        if not critic_agent.uses_approved_provider:
+            raise TypeError("income review requires the provider Critic adapter")
         if trace_sink is not None and not isinstance(trace_sink, ReviewTraceSink):
             raise TypeError("income review requires the safe trace sink contract")
         self._trace_sink = trace_sink or NoOpReviewTraceSink()
@@ -1213,9 +1213,9 @@ class IncomeReviewOrchestrator:
             model=model,
         )
         verification_agent = IncomeVerificationAgent(
-            OllamaIncomeToolDecisionModel(model)
+            ProviderToolDecisionModel(model)
         )
-        critic_agent = IncomeReviewCriticAgent(OllamaCriticDecisionModel(model))
+        critic_agent = IncomeReviewCriticAgent(ProviderCriticDecisionModel(model))
         return cls(
             extractor=extractor,
             verification_agent=verification_agent,
