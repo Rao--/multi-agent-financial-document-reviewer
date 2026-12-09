@@ -527,7 +527,12 @@ def _safe_detail_projection(
 ) -> tuple[_SafeDetails | None, _SafeUsage | None]:
     if details is None:
         return None, None
-    source = details.model_dump(mode="python", exclude_none=True, warnings="none")
+    source = details.model_dump(
+        mode="python",
+        exclude_none=True,
+        exclude={"task_name", "model_id", "stop_reason"},
+        warnings="none",
+    )
     input_tokens = source.pop("input_token_count", None)
     output_tokens = source.pop("output_token_count", None)
     safe_details = _SafeDetails.model_validate(source) if source else None

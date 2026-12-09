@@ -121,6 +121,22 @@ SafeDocumentType = Literal[
     "unsupported",
 ]
 SafeTraceDecisionAction = Literal["call_tool", "complete"]
+SafeTraceTaskName = Literal[
+    "agent2_income_verification",
+    "agent3_income_critic_initial",
+    "agent3_income_critic_repair",
+]
+SafeTraceStopReason = Literal[
+    "end_turn",
+    "tool_use",
+    "max_tokens",
+    "stop_sequence",
+    "guardrail_intervened",
+    "content_filtered",
+    "malformed_model_output",
+    "malformed_tool_use",
+    "model_context_window_exceeded",
+]
 SafeTraceToolName = Literal[
     "normalize_paystub_income",
     "normalize_w2_income",
@@ -290,6 +306,9 @@ class SanitizedTraceDetails(BaseModel):
     retry_number: Literal[1] | None = None
     input_token_count: int | None = Field(default=None, ge=0, le=1_000_000)
     output_token_count: int | None = Field(default=None, ge=0, le=1_000_000)
+    task_name: SafeTraceTaskName | None = None
+    model_id: str | None = Field(default=None, pattern=r"^us\.[A-Za-z0-9._:-]{1,120}$")
+    stop_reason: SafeTraceStopReason | None = None
 
     @model_validator(mode="after")
     def validate_details(self) -> "SanitizedTraceDetails":
@@ -385,6 +404,9 @@ class SanitizedTraceSpan(BaseModel):
                 "retry_number",
                 "input_token_count",
                 "output_token_count",
+                "task_name",
+                "model_id",
+                "stop_reason",
             },
             TraceStage.AGENT_2_DECISION_GUARD: {
                 "attempt_number",
@@ -404,12 +426,18 @@ class SanitizedTraceSpan(BaseModel):
                 "attempt_number",
                 "input_token_count",
                 "output_token_count",
+                "task_name",
+                "model_id",
+                "stop_reason",
             },
             TraceStage.AGENT_3_MODEL_REPAIR: {
                 "attempt_number",
                 "retry_number",
                 "input_token_count",
                 "output_token_count",
+                "task_name",
+                "model_id",
+                "stop_reason",
             },
         }
         if self.details is not None:

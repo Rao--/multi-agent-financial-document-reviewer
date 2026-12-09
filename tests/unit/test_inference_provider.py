@@ -1,8 +1,6 @@
-from financial_reviewer.local.model import (
-    APPROVED_PROVIDER_TYPES,
-    InferenceProvider,
-    OllamaModel,
-)
+from financial_reviewer.local.bedrock import BedrockProvider
+from financial_reviewer.local.model import InferenceProvider, OllamaModel
+from financial_reviewer.local.providers import APPROVED_PROVIDER_TYPES
 
 
 def test_ollama_model_satisfies_inference_provider():
@@ -19,5 +17,5 @@ def test_inference_provider_exposes_only_generate_structured():
     assert public_methods == {"generate_structured"}
 
 
-def test_approved_provider_types_contain_only_ollama_model():
-    assert APPROVED_PROVIDER_TYPES == frozenset({OllamaModel})
+def test_approved_provider_types_are_ollama_and_bedrock():
+    assert APPROVED_PROVIDER_TYPES == frozenset({OllamaModel, BedrockProvider})

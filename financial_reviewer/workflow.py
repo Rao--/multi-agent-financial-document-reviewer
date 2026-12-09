@@ -57,7 +57,8 @@ from financial_reviewer.foundation.config import (
 from financial_reviewer.foundation.intake import DocumentSubmission, IntakeError, SecureIntake
 from financial_reviewer.agents.agent2_verification import EvidenceLinkedFinding
 from financial_reviewer.agents.agent3_critic import CriticDecision
-from financial_reviewer.local.model import APPROVED_PROVIDER_TYPES, OllamaModel
+from financial_reviewer.local.model import OllamaModel
+from financial_reviewer.local.providers import APPROVED_PROVIDER_TYPES
 from financial_reviewer.local.observability import (
     AuditRecord,
     AuditWriteError,

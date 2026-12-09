@@ -36,12 +36,12 @@ from financial_reviewer.agents.agent2_verification import (
 )
 from financial_reviewer.foundation.schemas import DocumentType, StrictModel
 from financial_reviewer.local.model import (
-    APPROVED_PROVIDER_TYPES,
     LocalModelError,
     OllamaModel,
     _capture_local_model_usage,
     _LocalModelUsage,
 )
+from financial_reviewer.local.providers import APPROVED_PROVIDER_TYPES
 from financial_reviewer.local.telemetry import (
     ReviewTraceSpan,
     SanitizedTraceCause,
@@ -303,24 +303,27 @@ class _CriticAttemptUsageRecorder:
             self.usage = usage
 
     def trace_details(self, attempt_number: int) -> SanitizedTraceDetails:
-        """Map Ollama names into the trace schema's generic token counters."""
+        """Map usage and call metadata into the trace schema."""
 
-        input_token_count = (
-            self.usage.prompt_eval_count if self.usage is not None else None
-        )
-        output_token_count = self.usage.eval_count if self.usage is not None else None
+        usage = self.usage
+        call_fields = {
+            "input_token_count": usage.prompt_eval_count if usage is not None else None,
+            "output_token_count": usage.eval_count if usage is not None else None,
+            "model_id": usage.model_id if usage is not None else None,
+            "stop_reason": usage.stop_reason if usage is not None else None,
+        }
         if attempt_number == 1:
             return SanitizedTraceDetails(
                 attempt_number=1,
-                input_token_count=input_token_count,
-                output_token_count=output_token_count,
+                task_name=_INITIAL_TASK_NAME,
+                **call_fields,
             )
         if attempt_number == 2:
             return SanitizedTraceDetails(
                 attempt_number=2,
                 retry_number=1,
-                input_token_count=input_token_count,
-                output_token_count=output_token_count,
+                task_name=_REPAIR_TASK_NAME,
+                **call_fields,
             )
         raise RuntimeError("critic model attempt exceeds the trace contract")
 

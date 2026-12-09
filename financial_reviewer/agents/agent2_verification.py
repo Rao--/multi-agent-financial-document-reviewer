@@ -48,12 +48,12 @@ from financial_reviewer.foundation.schemas import (
     ValidatedExtraction,
 )
 from financial_reviewer.local.model import (
-    APPROVED_PROVIDER_TYPES,
     LocalModelError,
     OllamaModel,
     _capture_local_model_usage,
     _LocalModelUsage,
 )
+from financial_reviewer.local.providers import APPROVED_PROVIDER_TYPES
 from financial_reviewer.local.telemetry import (
     ReviewTraceSpan,
     SanitizedTraceCause,
@@ -1092,18 +1092,25 @@ class IncomeVerificationAgent:
         action, tool_name = self._decision_trace_values(candidate)
         input_tokens: int | None = None
         output_tokens: int | None = None
+        model_id: str | None = None
+        stop_reason: str | None = None
         usage = usage_recorder.usage
         if type(usage) is _LocalModelUsage:
             input_tokens = usage.prompt_eval_count
             output_tokens = usage.eval_count
+            model_id = usage.model_id
+            stop_reason = usage.stop_reason
         try:
             return SanitizedTraceDetails(
                 attempt_number=attempt_number,
                 decision_action=action,
                 tool_name=tool_name,
                 retry_number=retry_number,
+                task_name=_INCOME_TOOL_TASK_NAME,
                 input_token_count=input_tokens,
                 output_token_count=output_tokens,
+                model_id=model_id,
+                stop_reason=stop_reason,
             )
         except Exception:
             # A future usage adapter cannot turn a valid model decision into a

@@ -120,6 +120,9 @@ model (vLLM, TGI or NVIDIA NIM), no internet egress, signed weights and the same
 | D-3 | Duplicate JSON keys in Bedrock responses | Rejected by a `before-parse` guard on the raw body (`financial_reviewer/local/bedrock_guard.py`). botocore's JSON parser keeps the last duplicate silently, so the guard is required. |
 | D-4 | What may Bedrock calls record in telemetry? | Input and output token counts, caller task name (closed set), attempt number, model ID (allowlisted profile) and stop reason. No prompt, document text, model output or extracted values. |
 | D-5 | Which Claude Haiku version is on the allowlist? | No default. Startup requires an explicit model ID in configuration. The version is chosen in Phase 3 from eval results (O-1). |
+| D-6 | Where do the provider and its approved types live? | `financial_reviewer/local/providers.py` holds `APPROVED_PROVIDER_TYPES = {OllamaModel, BedrockProvider}`. Moving it out of `model.py` avoids a circular import with `bedrock.py`. |
+| D-7 | What Bedrock call details reach the trace? | Token counts, `task_name` (closed set), `model_id` (must match `us.` profile pattern) and `stop_reason` (Converse closed set). Telemetry and OTLP projection accept these; the LangSmith evaluation projection is handled separately. |
+| D-8 | Is `strict` set on the Bedrock tool spec? | Not set. The flag exists in the Converse model, but its effect for Haiku is not confirmed from AWS docs. Confirm the docs and test it before turning it on. |
 
 ## 10. Open items
 

@@ -1186,12 +1186,16 @@ def _validated_tree(
     return safe, root, children
 
 
+_PROVIDER_CALL_FIELDS = frozenset({"task_name", "model_id", "stop_reason"})
+
+
 def _details(span: SanitizedTraceSpan) -> dict[str, object]:
     if span.details is None:
         return {}
     return span.details.model_dump(
         mode="python",
         exclude_none=True,
+        exclude=_PROVIDER_CALL_FIELDS,
         warnings="none",
     )
 

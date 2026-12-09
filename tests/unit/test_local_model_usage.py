@@ -84,6 +84,8 @@ def test_usage_capture_returns_original_output_and_keeps_only_safe_counts(
     assert {item.name for item in fields(_LocalModelUsage)} == {
         "prompt_eval_count",
         "eval_count",
+        "model_id",
+        "stop_reason",
     }
     assert sentinel not in repr(recorder.records)
     assert output not in repr(recorder.records)
