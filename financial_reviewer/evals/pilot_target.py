@@ -47,6 +47,7 @@ from financial_reviewer.agents.agent3_critic import (
     MAX_CRITIC_REPAIR_ATTEMPTS,
     ProviderCriticDecisionModel,
 )
+from financial_reviewer.foundation.config import LocalModelSettings
 from financial_reviewer.evals.pilot_dataset import (
     DEFAULT_TASK4_CANDIDATE_PATH,
     TASK4_CANDIDATE_DATASET_VERSION,
@@ -1721,6 +1722,7 @@ def _run_case(
     try:
         orchestrator = IncomeReviewOrchestrator.local(
             runtime_root,
+            settings=LocalModelSettings(),
             trace_sink=sink,
         )
         agent2_adapter = orchestrator._workflow._verification_agent._decision_model

@@ -50,15 +50,12 @@ from financial_reviewer.agents.agent1_extraction import (
     extract_tax_form_deterministically,
 )
 from financial_reviewer.foundation.config import (
-    LocalModelSettings,
     UnsafeRuntimeConfigurationError,
     ensure_cloud_tracing_disabled,
 )
 from financial_reviewer.foundation.intake import DocumentSubmission, IntakeError, SecureIntake
 from financial_reviewer.agents.agent2_verification import EvidenceLinkedFinding
 from financial_reviewer.agents.agent3_critic import CriticDecision
-from financial_reviewer.local.model import OllamaModel
-from financial_reviewer.local.providers import APPROVED_PROVIDER_TYPES
 from financial_reviewer.local.observability import (
     AuditRecord,
     AuditWriteError,
@@ -1203,10 +1200,8 @@ class DocumentExtractionReviewer:
     def __init__(
         self,
         *,
-        settings: LocalModelSettings,
         document_store: LocalDocumentStore,
         audit_store: LocalJsonlAuditStore,
-        model: OllamaModel | None = None,
         intake: SecureIntake | None = None,
         logger: PIISafeStructuredLogger | None = None,
         telemetry: TelemetrySink | None = None,
@@ -1216,21 +1211,13 @@ class DocumentExtractionReviewer:
 
         Exact concrete types are required at this boundary so an alternate
         adapter cannot quietly introduce cloud inference, unsafe logging, or a
-        different storage implementation.  Optional dependencies receive safe
-        local defaults, including disabled external telemetry.
+        different storage implementation.  The extractor is deterministic and
+        takes no model or inference settings: Agents 2 and 3 own every model
+        call.  Optional dependencies receive safe local defaults, including
+        disabled external telemetry.
         """
 
         ensure_cloud_tracing_disabled()
-        if type(settings) is not LocalModelSettings:
-            raise TypeError("Milestone 1 requires the validated local model settings.")
-        try:
-            settings = LocalModelSettings.model_validate(
-                settings.model_dump(mode="python", warnings="none")
-            )
-        except (AttributeError, TypeError, ValueError):
-            raise UnsafeRuntimeConfigurationError(
-                "The local model settings failed security validation."
-            ) from None
         if type(document_store) is not LocalDocumentStore:
             raise TypeError("Milestone 1 requires the local document store.")
         if type(audit_store) is not LocalJsonlAuditStore:
@@ -1239,18 +1226,10 @@ class DocumentExtractionReviewer:
             raise TypeError("Milestone 1 requires the PII-safe structured logger.")
         if intake is not None and type(intake) is not SecureIntake:
             raise TypeError("Milestone 1 requires the secure local intake boundary.")
-        if model is not None and type(model) not in APPROVED_PROVIDER_TYPES:
-            raise TypeError("Milestone 1 requires the loopback-only Ollama adapter.")
-        if model is not None and model.settings != settings:
-            raise UnsafeRuntimeConfigurationError(
-                "The model adapter does not satisfy the production local boundary."
-            )
         if trace_sink is not None and not isinstance(trace_sink, ReviewTraceSink):
             raise TypeError("The trace adapter must implement ReviewTraceSink.")
-        self._settings = settings
         self._store = document_store
         self._audit = audit_store
-        self._model = model or OllamaModel(settings)
         self._intake = intake or SecureIntake()
         self._logger = logger or PIISafeStructuredLogger()
         self._telemetry = telemetry or DisabledLangSmithTelemetrySink()
@@ -1266,8 +1245,6 @@ class DocumentExtractionReviewer:
         cls,
         root: Path,
         *,
-        settings: LocalModelSettings | None = None,
-        model: OllamaModel | None = None,
         trace_sink: ReviewTraceSink | None = None,
     ) -> "DocumentExtractionReviewer":
         """Create a reviewer under one owner-only local runtime directory.
@@ -1294,14 +1271,11 @@ class DocumentExtractionReviewer:
             root = root.resolve(strict=True)
         except OSError:
             raise StorageError() from None
-        settings = settings or LocalModelSettings()
         document_store = LocalDocumentStore(root / "documents")
         audit_store = LocalJsonlAuditStore(root / "audit" / "events.jsonl")
         return cls(
-            settings=settings,
             document_store=document_store,
             audit_store=audit_store,
-            model=model,
             trace_sink=trace_sink,
         )
 
@@ -1444,7 +1418,7 @@ class DocumentExtractionReviewer:
             configuration, validation, evidence, telemetry, audit, and
             unexpected failures all close release and preserve a human-review
             path without returning document contents in the failure. This
-            slice never calls the configured local-model adapter.
+            slice never calls a model.
         """
 
         correlation_id = new_correlation_id()
@@ -1457,10 +1431,6 @@ class DocumentExtractionReviewer:
         preflight_span = review_span.start_child(TraceStage.RUNTIME_PREFLIGHT)
         try:
             ensure_cloud_tracing_disabled()
-            if self._model.settings != self._settings:
-                raise UnsafeRuntimeConfigurationError(
-                    "The local model configuration changed after reviewer construction."
-                )
         except UnsafeRuntimeConfigurationError:
             causes = (
                 _trace_cause(

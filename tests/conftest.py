@@ -43,6 +43,13 @@ def disable_ambient_cloud_tracing(monkeypatch: pytest.MonkeyPatch):
     set_verbose(False)
 
 
+@pytest.fixture(autouse=True)
+def default_inference_provider(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Tests run on the loopback Ollama provider unless a test selects another."""
+
+    monkeypatch.setenv("FINANCIAL_REVIEWER_MODEL_PROVIDER", "ollama")
+
+
 @pytest.fixture
 def synthetic_pay_stub_text() -> str:
     return (

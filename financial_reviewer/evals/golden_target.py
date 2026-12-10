@@ -84,6 +84,7 @@ from financial_reviewer.evals.trace_evaluation import (
     assess_task2_trace_admission,
 )
 from financial_reviewer.foundation.config import (
+    LocalModelSettings,
     UnsafeRuntimeConfigurationError,
     ensure_cloud_tracing_disabled,
 )
@@ -1076,7 +1077,11 @@ def _run_case(local_case: _LocalCase, *, runtime_root: Path) -> Task6GoldenCaseR
     sink = _TraceSink()
     started = perf_counter_ns()
     try:
-        orchestrator = IncomeReviewOrchestrator.local(runtime_root, trace_sink=sink)
+        orchestrator = IncomeReviewOrchestrator.local(
+            runtime_root,
+            settings=LocalModelSettings(),
+            trace_sink=sink,
+        )
         agent2_adapter = orchestrator._workflow._verification_agent._decision_model
         critic_adapter = orchestrator._workflow._critic_agent._decision_model
         with _scripted_model_boundaries(

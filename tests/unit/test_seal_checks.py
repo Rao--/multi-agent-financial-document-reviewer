@@ -47,6 +47,7 @@ def test_agent3_adapter_rejects_unapproved_transport(transport):
 
 
 @pytest.mark.parametrize("transport", [_FakeTransport(), _OllamaSubclass(LocalModelSettings())])
-def test_workflow_rejects_unapproved_model(tmp_path: Path, transport):
-    with pytest.raises(TypeError, match="loopback-only Ollama adapter"):
-        DocumentExtractionReviewer.local(tmp_path, settings=LocalModelSettings(), model=transport)
+def test_workflow_takes_no_model_adapter(tmp_path: Path, transport):
+    # The deterministic extractor has no model slot, so no transport can enter it.
+    with pytest.raises(TypeError, match="model"):
+        DocumentExtractionReviewer.local(tmp_path, model=transport)

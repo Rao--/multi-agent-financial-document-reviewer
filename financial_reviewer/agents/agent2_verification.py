@@ -49,7 +49,7 @@ from financial_reviewer.foundation.schemas import (
 )
 from financial_reviewer.local.model import (
     LocalModelError,
-    OllamaModel,
+    InferenceProvider,
     _capture_local_model_usage,
     _LocalModelUsage,
 )
@@ -458,8 +458,8 @@ class ProviderToolDecisionModel:
 
     __slots__ = ("_model",)
 
-    def __init__(self, model: OllamaModel) -> None:
-        """Require the repository's sealed loopback-only Ollama transport."""
+    def __init__(self, model: InferenceProvider) -> None:
+        """Require an approved inference transport from the closed provider set."""
 
         if type(model) not in APPROVED_PROVIDER_TYPES:
             raise TypeError("Agent 2 requires an approved inference provider")

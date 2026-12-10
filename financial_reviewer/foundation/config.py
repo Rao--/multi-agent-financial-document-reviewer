@@ -27,7 +27,14 @@ from dataclasses import dataclass
 from typing import Final, Literal, Self
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 
 # Ambient switches checked before construction and again before model egress.
@@ -314,7 +321,6 @@ class LocalModelSettings(BaseModel):
     base_url: str = "http://127.0.0.1:11434"
     model: str = DEFAULT_ALLOWED_MODELS[0]
     allowed_models: tuple[str, ...] = DEFAULT_ALLOWED_MODELS
-    allow_cloud_fallback: Literal[False] = False
 
     # Deterministic generation controls.  Literal values prevent callers from
     # silently weakening determinism for this milestone.
@@ -428,7 +434,6 @@ class LocalModelSettings(BaseModel):
             "FINANCIAL_REVIEWER_MODEL_PROVIDER": "provider",
             "FINANCIAL_REVIEWER_OLLAMA_BASE_URL": "base_url",
             "FINANCIAL_REVIEWER_OLLAMA_MODEL": "model",
-            "FINANCIAL_REVIEWER_ALLOW_CLOUD_FALLBACK": "allow_cloud_fallback",
             "FINANCIAL_REVIEWER_MODEL_SEED": "seed",
             "FINANCIAL_REVIEWER_MODEL_NUM_PREDICT": "num_predict",
             "FINANCIAL_REVIEWER_CONNECT_TIMEOUT_SECONDS": "connect_timeout_seconds",
@@ -442,16 +447,7 @@ class LocalModelSettings(BaseModel):
             field_name: source[environment_name]
             for environment_name, field_name in field_names.items()
             if environment_name in source
-            and environment_name != "FINANCIAL_REVIEWER_ALLOW_CLOUD_FALLBACK"
         }
-
-        fallback_value = source.get("FINANCIAL_REVIEWER_ALLOW_CLOUD_FALLBACK")
-        if fallback_value is not None:
-            # Literal[False] remains the final enforcement point; the explicit
-            # conversion only makes conventional textual false values usable.
-            values["allow_cloud_fallback"] = (
-                False if not _ambient_value_is_truthy(fallback_value) else True
-            )
 
         allowlist_value = source.get("FINANCIAL_REVIEWER_OLLAMA_ALLOWED_MODELS")
         if allowlist_value is not None:
@@ -462,12 +458,148 @@ class LocalModelSettings(BaseModel):
         return cls.model_validate(values)
 
 
+_US_INFERENCE_PROFILE = re.compile(r"^us\.[A-Za-z0-9._:-]{1,120}$")
+_PROVIDER_ENVIRONMENT_NAME: Final[str] = "FINANCIAL_REVIEWER_MODEL_PROVIDER"
+_REMOVED_ENVIRONMENT_NAMES: Final[frozenset[str]] = frozenset(
+    {"FINANCIAL_REVIEWER_ALLOW_CLOUD_FALLBACK"}
+)
+_BEDROCK_ENVIRONMENT_NAMES: Final[frozenset[str]] = frozenset(
+    {
+        "FINANCIAL_REVIEWER_BEDROCK_MODEL_ID",
+        "FINANCIAL_REVIEWER_BEDROCK_ALLOWED_MODEL_IDS",
+        "FINANCIAL_REVIEWER_BEDROCK_MAX_OUTPUT_TOKENS",
+    }
+)
+_OLLAMA_ENVIRONMENT_NAMES: Final[frozenset[str]] = frozenset(
+    {
+        "FINANCIAL_REVIEWER_OLLAMA_BASE_URL",
+        "FINANCIAL_REVIEWER_OLLAMA_MODEL",
+        "FINANCIAL_REVIEWER_OLLAMA_ALLOWED_MODELS",
+        "FINANCIAL_REVIEWER_MODEL_SEED",
+        "FINANCIAL_REVIEWER_MODEL_NUM_PREDICT",
+        "FINANCIAL_REVIEWER_CONNECT_TIMEOUT_SECONDS",
+        "FINANCIAL_REVIEWER_REQUEST_TIMEOUT_SECONDS",
+        "FINANCIAL_REVIEWER_MAX_DOCUMENT_CHARS",
+        "FINANCIAL_REVIEWER_MAX_SCHEMA_BYTES",
+        "FINANCIAL_REVIEWER_MAX_RESPONSE_BYTES",
+        "FINANCIAL_REVIEWER_MAX_OUTPUT_CHARS",
+    }
+)
+
+
+class BedrockSettings(BaseModel):
+    """Validated settings for one Converse model on a US geographic inference profile."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+        frozen=True,
+        str_strip_whitespace=True,
+        revalidate_instances="always",
+    )
+
+    provider: Literal["bedrock"] = "bedrock"
+    region: Literal["us-east-1"] = "us-east-1"
+    model_id: str
+    allowed_model_ids: tuple[str, ...]
+    max_output_tokens: int = Field(default=1024, ge=1, le=4096)
+
+    @field_validator("model_id")
+    @classmethod
+    def validate_model_id(cls, value: str) -> str:
+        if not _US_INFERENCE_PROFILE.fullmatch(value):
+            raise ValueError("The Bedrock model must be a US geographic inference profile")
+        return value
+
+    @field_validator("allowed_model_ids")
+    @classmethod
+    def validate_allowed_model_ids(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        if not value or len(value) > 32:
+            raise ValueError("The Bedrock allowlist must contain 1 to 32 entries")
+        if len(set(value)) != len(value):
+            raise ValueError("The Bedrock allowlist cannot contain duplicates")
+        if any(not _US_INFERENCE_PROFILE.fullmatch(item) for item in value):
+            raise ValueError("Every Bedrock allowlist entry must be a US geographic inference profile")
+        return value
+
+    @model_validator(mode="after")
+    def validate_selected_model_is_allowlisted(self) -> Self:
+        if self.model_id not in self.allowed_model_ids:
+            raise ValueError("The selected Bedrock model is not in the allowlist")
+        return self
+
+    @classmethod
+    def from_environment(cls, environ: Mapping[str, str]) -> Self:
+        values: dict[str, object] = {}
+        if "FINANCIAL_REVIEWER_BEDROCK_MODEL_ID" in environ:
+            values["model_id"] = environ["FINANCIAL_REVIEWER_BEDROCK_MODEL_ID"]
+        if "FINANCIAL_REVIEWER_BEDROCK_ALLOWED_MODEL_IDS" in environ:
+            values["allowed_model_ids"] = tuple(
+                item.strip()
+                for item in environ["FINANCIAL_REVIEWER_BEDROCK_ALLOWED_MODEL_IDS"].split(",")
+                if item.strip()
+            )
+        if "FINANCIAL_REVIEWER_BEDROCK_MAX_OUTPUT_TOKENS" in environ:
+            values["max_output_tokens"] = environ[
+                "FINANCIAL_REVIEWER_BEDROCK_MAX_OUTPUT_TOKENS"
+            ]
+        return cls.model_validate(values)
+
+
+def load_inference_settings(
+    environ: Mapping[str, str] | None = None,
+) -> LocalModelSettings | BedrockSettings:
+    """Select exactly one inference provider from the environment, failing closed."""
+
+    source = os.environ if environ is None else environ
+    ensure_cloud_tracing_disabled(source)
+    if any(name in source for name in _REMOVED_ENVIRONMENT_NAMES):
+        raise UnsafeRuntimeConfigurationError(
+            "The cloud fallback setting was removed; select an inference provider instead."
+        )
+    provider = source.get(_PROVIDER_ENVIRONMENT_NAME)
+    if provider is None:
+        raise UnsafeRuntimeConfigurationError(
+            "An inference provider must be selected: ollama or bedrock."
+        )
+    if provider not in {"ollama", "bedrock"}:
+        raise UnsafeRuntimeConfigurationError(
+            "The inference provider is unknown: expected ollama or bedrock."
+        )
+    bedrock_names = {name for name in source if name.startswith("FINANCIAL_REVIEWER_BEDROCK_")}
+    ollama_names = {name for name in source if name in _OLLAMA_ENVIRONMENT_NAMES}
+    if provider == "ollama":
+        if bedrock_names:
+            raise UnsafeRuntimeConfigurationError(
+                "Bedrock settings are not allowed with the ollama provider."
+            )
+        try:
+            return LocalModelSettings.from_environment(source)
+        except ValidationError:
+            raise UnsafeRuntimeConfigurationError(
+                "The Ollama settings failed validation."
+            ) from None
+    if ollama_names:
+        raise UnsafeRuntimeConfigurationError(
+            "Ollama settings are not allowed with the bedrock provider."
+        )
+    if bedrock_names - _BEDROCK_ENVIRONMENT_NAMES:
+        raise UnsafeRuntimeConfigurationError("An unknown Bedrock setting was supplied.")
+    try:
+        return BedrockSettings.from_environment(source)
+    except ValidationError:
+        raise UnsafeRuntimeConfigurationError(
+            "The Bedrock settings failed validation."
+        ) from None
+
+
 # Deliberately narrow aliases for callers that describe this object by its role.
 LocalOnlyModelConfig = LocalModelSettings
 __all__ = [
+    "BedrockSettings",
     "DEFAULT_ALLOWED_MODELS",
     "LocalModelSettings",
     "LocalOnlyModelConfig",
+    "load_inference_settings",
     "SYNTHETIC_EVALUATION_LANGSMITH_PROJECT",
     "TRACING_ENVIRONMENT_VARIABLES",
     "UnsafeRuntimeConfigurationError",

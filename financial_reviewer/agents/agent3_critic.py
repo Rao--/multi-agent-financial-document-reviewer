@@ -37,7 +37,7 @@ from financial_reviewer.agents.agent2_verification import (
 from financial_reviewer.foundation.schemas import DocumentType, StrictModel
 from financial_reviewer.local.model import (
     LocalModelError,
-    OllamaModel,
+    InferenceProvider,
     _capture_local_model_usage,
     _LocalModelUsage,
 )
@@ -341,8 +341,8 @@ class ProviderCriticDecisionModel:
 
     __slots__ = ("_model",)
 
-    def __init__(self, model: OllamaModel) -> None:
-        """Require the repository's immutable loopback-only Ollama adapter."""
+    def __init__(self, model: InferenceProvider) -> None:
+        """Require an approved inference transport from the closed provider set."""
 
         if type(model) not in APPROVED_PROVIDER_TYPES:
             raise TypeError("Critic Agent requires an approved inference provider")

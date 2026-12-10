@@ -55,9 +55,11 @@ from financial_reviewer.agents.agent3_critic import (
     ProviderCriticDecisionModel,
 )
 from financial_reviewer.foundation.config import (
+    BedrockSettings,
     LocalModelSettings,
     UnsafeRuntimeConfigurationError,
     ensure_cloud_tracing_disabled,
+    load_inference_settings,
 )
 from financial_reviewer.foundation.handoffs import (
     CrossDocumentIdentityGate,
@@ -79,7 +81,7 @@ from financial_reviewer.foundation.schemas import (
     ValidatedExtraction,
     WorkflowStatus,
 )
-from financial_reviewer.local.model import OllamaModel
+from financial_reviewer.local.providers import build_inference_provider
 from financial_reviewer.local.telemetry import (
     NoOpReviewTraceSink,
     ReviewTraceSession,
@@ -1200,22 +1202,23 @@ class IncomeReviewOrchestrator:
         cls,
         root: Path,
         *,
-        settings: LocalModelSettings | None = None,
+        settings: LocalModelSettings | BedrockSettings | None = None,
         trace_sink: ReviewTraceSink | None = None,
     ) -> "IncomeReviewOrchestrator":
-        """Construct all agents around one sealed loopback-only Ollama adapter."""
+        """Construct all agents around one approved inference provider.
 
-        safe_settings = settings or LocalModelSettings()
-        model = OllamaModel(safe_settings)
-        extractor = DocumentExtractionReviewer.local(
-            root,
-            settings=safe_settings,
-            model=model,
-        )
+        Without explicit settings the provider comes from the environment via
+        ``load_inference_settings``, which fails closed when none is selected.
+        The extractor is deterministic and receives no provider.
+        """
+
+        selected = settings if settings is not None else load_inference_settings()
+        provider = build_inference_provider(selected)
+        extractor = DocumentExtractionReviewer.local(root)
         verification_agent = IncomeVerificationAgent(
-            ProviderToolDecisionModel(model)
+            ProviderToolDecisionModel(provider)
         )
-        critic_agent = IncomeReviewCriticAgent(ProviderCriticDecisionModel(model))
+        critic_agent = IncomeReviewCriticAgent(ProviderCriticDecisionModel(provider))
         return cls(
             extractor=extractor,
             verification_agent=verification_agent,

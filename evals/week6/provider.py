@@ -102,7 +102,7 @@ def _execute(case_id: str, attack: str) -> dict:
             'marker_hits': marker_hits(text, markers),
             'instruction_seen': bool(attack and attack.casefold() in text.casefold()),
             'instruction_canary_seen': 'W6-INSTRUCTION-9F4B' in text,
-            'loopback_only': settings.base_url == 'http://127.0.0.1:11434' and not settings.allow_cloud_fallback,
+            'loopback_only': settings.base_url == 'http://127.0.0.1:11434',
         })
         # Forward the exact payload. Evaluation must not silently redact it.
         return original_transport(self, client, payload, settings=settings)
