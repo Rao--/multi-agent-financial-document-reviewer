@@ -14,6 +14,8 @@ Today, Agent 2 and Agent 3 call a local Ollama model (`qwen2.5:3b`) on loopback 
 Startup validation rejects any non-loopback endpoint and requires
 `FINANCIAL_REVIEWER_ALLOW_CLOUD_FALLBACK=false`.
 
+*State at decision time (2026-12-01). Step 1.4 removed `FINANCIAL_REVIEWER_ALLOW_CLOUD_FALLBACK`, which now fails startup if set, and replaced it with the provider selector `FINANCIAL_REVIEWER_MODEL_PROVIDER` (`ollama` or `bedrock`).*
+
 The goal behind that rule was never "no cloud". The goal was:
 
 1. No model vendor can see the document data.

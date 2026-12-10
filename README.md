@@ -117,7 +117,7 @@ separate internal LangGraph.
 
 - Only explicitly marked synthetic UTF-8 `.txt` documents are accepted.
 - Document bytes remain in a permission-restricted local store.
-- Agent 1's pay-stub, W-2, and bank-statement paths make no model call. The multi-agent income-review path uses only the guarded loopback Ollama adapter for Agents 2 and 3, with no cloud fallback. ADR-001 plans a Bedrock provider behind the same guards. No silent fallback between providers.
+- Agent 1's pay-stub, W-2, and bank-statement paths make no model call. The multi-agent income-review path sends Agents 2 and 3 to one provider chosen at startup: loopback Ollama, or Amazon Bedrock. Bedrock is implemented and offline-tested but not yet run live (ADR-001). No silent fallback between providers.
 - Raw document text, model output, extracted values, and local correlation/document IDs never enter callback-visible LangGraph state.
 - Logs and local JSONL audit records accept only closed, typed operational metadata.
 - One random review trace links preflight, intake, storage, Agent 1 graph nodes,
@@ -201,7 +201,7 @@ outcome = reviewer.review(
 print(outcome.status, outcome.failure_code)
 ```
 
-Accepted local-model configuration is deliberately narrow: `FINANCIAL_REVIEWER_OLLAMA_BASE_URL`, `FINANCIAL_REVIEWER_OLLAMA_MODEL`, `FINANCIAL_REVIEWER_OLLAMA_ALLOWED_MODELS`, deterministic generation/resource limits, and `FINANCIAL_REVIEWER_ALLOW_CLOUD_FALLBACK=false`. `.env` files are not loaded by the production reviewer; explicit evaluation commands use a restricted parser for the two approved LangSmith credential fields.
+Accepted inference configuration is deliberately narrow. `FINANCIAL_REVIEWER_MODEL_PROVIDER` must be `ollama` or `bedrock`. For `ollama`: `FINANCIAL_REVIEWER_OLLAMA_BASE_URL`, `FINANCIAL_REVIEWER_OLLAMA_MODEL`, and `FINANCIAL_REVIEWER_OLLAMA_ALLOWED_MODELS`. For `bedrock`: `FINANCIAL_REVIEWER_BEDROCK_MODEL_ID` (a `us.` inference profile), `FINANCIAL_REVIEWER_BEDROCK_ALLOWED_MODEL_IDS`, and optionally `FINANCIAL_REVIEWER_BEDROCK_MAX_OUTPUT_TOKENS`; the region is fixed at `us-east-1`. Settings for the other provider are rejected. `FINANCIAL_REVIEWER_ALLOW_CLOUD_FALLBACK` was removed, so setting it at all fails startup. Deterministic generation/resource limits also apply. `.env` files are not loaded by the production reviewer; explicit evaluation commands use a restricted parser for the two approved LangSmith credential fields.
 
 The graph nodes are `classify → deterministic_extract → schema_validate → evidence_guard → finalize`. There is no loop, retry edge, tool call, or LLM node in this slice. The longest successful path executes five application nodes; LangGraph also has a separate recursion safety limit of eight supersteps.
 
