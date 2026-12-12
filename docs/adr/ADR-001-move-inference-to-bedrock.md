@@ -128,15 +128,15 @@ model (vLLM, TGI or NVIDIA NIM), no internet egress, signed weights and the same
 
 ## 10. Open items
 
-| ID | Item |
-|---|---|
-| O-1 | Claude Haiku version: no default (D-5). The version is chosen in Phase 3 from eval results. |
-| O-2 | Same model for Agent 2 and Agent 3, or different models. |
-| O-3 | Invocation log retention period and log destination (CloudWatch Logs, S3 or both). |
-| O-4 | Monthly AWS budget. |
-| O-5 | Synthetic data only, or add a redaction / PII layer before real documents. |
-| O-6 | Is the US geography boundary acceptable, or must inference stay in one region? If one region is required: Claude Haiku 4.5 on the `bedrock-mantle` endpoint supports in-region calls in `us-east-1`, but only through the Messages API (not Converse), so it needs a second adapter. Claude Haiku 5.5 has no in-region option in `us-east-1`. (Checked against the AWS model cards, Dec 3, 2026.) |
-| O-7 | Do any SCPs in the target account deny `us-east-2` or `us-west-2`? |
+| ID | Item | Decision |
+|---|---|---|
+| O-1 | Claude Haiku version: no default (D-5). The version is chosen in Phase 3 from eval results. | **Closed.** Confirmed: no default; version chosen in Phase 3 from eval results. |
+| O-2 | Same model for Agent 2 and Agent 3, or different models. | **Closed.** Same model for both for now. Can be split later if evals show a benefit. |
+| O-3 | Invocation log retention period and log destination (CloudWatch Logs, S3 or both). | **Closed.** CloudWatch Logs only, 14-day retention, metadata only (no prompt or output text). Live in `infra/logging/`. |
+| O-4 | Monthly AWS budget. | **Closed.** $20 USD monthly alarm at 80% actual and 100% forecasted. Live in `infra/budgets/`. |
+| O-5 | Synthetic data only, or add a redaction / PII layer before real documents. | **Open.** Revisit before any real document is processed. |
+| O-6 | Is the US geography boundary acceptable, or must inference stay in one region? | **Closed.** US geography boundary accepted, via the `us.` inference profile. No single-region requirement. The one-region option (Haiku 4.5 on `bedrock-mantle`, Messages API, second adapter) is not needed. The profile's US-only routing set should be confirmed in AWS docs before real documents are processed. (Earlier note: Haiku 5.5 has no in-region option in `us-east-1`, checked against AWS model cards, Dec 3, 2026.) |
+| O-7 | Do any SCPs in the target account deny `us-east-2` or `us-west-2`? | **Closed, not applicable.** The account is not in an AWS Organization, so no SCPs apply. Also moot now that O-6 is closed. |
 
 ## 11. References
 
