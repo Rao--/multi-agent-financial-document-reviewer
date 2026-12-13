@@ -124,7 +124,7 @@ model (vLLM, TGI or NVIDIA NIM), no internet egress, signed weights and the same
 | D-5 | Which Claude Haiku version is on the allowlist? | No default. Startup requires an explicit model ID in configuration. The version is chosen in Phase 3 from eval results (O-1). |
 | D-6 | Where do the provider and its approved types live? | `financial_reviewer/local/providers.py` holds `APPROVED_PROVIDER_TYPES = {OllamaModel, BedrockProvider}`. Moving it out of `model.py` avoids a circular import with `bedrock.py`. |
 | D-7 | What Bedrock call details reach the trace? | Token counts, `task_name` (closed set), `model_id` (must match `us.` profile pattern) and `stop_reason` (Converse closed set). Telemetry and OTLP projection accept these; the LangSmith evaluation projection is handled separately. |
-| D-8 | Is `strict` set on the Bedrock tool spec? | Not set. The flag exists in the Converse model, but its effect for Haiku is not confirmed from AWS docs. Confirm the docs and test it before turning it on. |
+| D-8 | Is `strict` set on the Bedrock tool spec? | **Not set.** Tested 2026-12-13 on Claude Haiku 4.5 (`evals/bedrock_probe/d8_probe.py`, four synthetic calls). With `strict` set, a minimal schema was accepted and returned valid output. The production Agent 2 decision envelope was rejected: `Schema type 'oneOf' is not supported`. With `strict` unset, the production envelope returned valid output. Keep `strict` unset. Code validation still runs on every output. Turning `strict` on would need a flattened schema without `oneOf`, which is an optional later change. Claude Haiku 5.5 is not yet tested (model agreement pending). |
 
 ## 10. Open items
 
