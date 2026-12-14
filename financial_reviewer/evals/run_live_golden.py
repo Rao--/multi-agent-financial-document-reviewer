@@ -34,6 +34,14 @@ SUMMARY_SCHEMA = "live-golden-v1"
 APPROVED_BEDROCK_MODEL = "us.anthropic.claude-haiku-4-5-20251001-v1:0"
 OLLAMA_MODEL = "qwen2.5:3b"
 _OUTCOME_KEYS = ("status", "release_allowed", "final_reason_code", "failure_code")
+_CHECK_FIELDS = (
+    "outcome_contract_match",
+    "policy_route_match",
+    "trajectory_match",
+    "resource_bounds_pass",
+    "trace_completeness_pass",
+    "trace_privacy_pass",
+)
 
 
 def select_settings(transport: str) -> LocalModelSettings | BedrockSettings:
@@ -66,7 +74,11 @@ def _token_total(spans: Any, field: str) -> int:
 def summarize(result: Task6GoldenRunResult, *, transport: str) -> dict[str, Any]:
     """Reduce one golden run to closed, comparable fields."""
 
-    failures = {attempt.case_id: attempt.failure_code for attempt in result.attempts if attempt.status == "failed"}
+    failures = {
+        attempt.case_id: (attempt.failure_code, attempt.failure_detail)
+        for attempt in result.attempts
+        if attempt.status == "failed"
+    }
     cases: list[dict[str, Any]] = []
     for run in result.cases:
         outcome = run.outcome.model_dump(mode="json")
@@ -77,13 +89,21 @@ def summarize(result: Task6GoldenRunResult, *, transport: str) -> dict[str, Any]
             "expected_release_allowed": run.evaluation.expected_release_allowed,
             "quality_pass": run.evaluation.quality_pass,
             "false_release": run.evaluation.false_release,
+            # Per-check scores (0 or 1) so a quality failure names the check that failed.
+            **{name: int(getattr(run.evaluation, name)) for name in _CHECK_FIELDS},
+            "verification_reason_assessment": str(run.evaluation.verification_reason_assessment),
             "latency_ms": round(run.latency_ms, 1),
             "span_count": run.span_count,
             "input_tokens": _token_total(run.spans, "input_token_count"),
             "output_tokens": _token_total(run.spans, "output_token_count"),
         })
-    for case_id, code in failures.items():
-        cases.append({"case_id": case_id, "attempt_status": "failed", "failure_code": code})
+    for case_id, (code, detail) in failures.items():
+        cases.append({
+            "case_id": case_id,
+            "attempt_status": "failed",
+            "failure_code": code,
+            "failure_detail": detail,  # exception class name only
+        })
     cases.sort(key=lambda item: item["case_id"])
     evaluated = [case for case in cases if case["attempt_status"] == "evaluated"]
     return {

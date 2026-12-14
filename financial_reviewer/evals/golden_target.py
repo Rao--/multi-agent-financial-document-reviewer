@@ -180,10 +180,19 @@ _MODEL_PATCH_LOCK: Final = RLock()
 
 
 class Task6GoldenTargetError(RuntimeError):
-    """Fixed-code target failure that never renders local fixture content."""
+    """Fixed-code target failure that never renders local fixture content.
 
-    def __init__(self, code: Task6GoldenTargetFailureCode) -> None:
+    ``detail`` carries only the exception class name of the underlying error,
+    so a failed attempt can be diagnosed without exporting its message or input.
+    """
+
+    def __init__(
+        self,
+        code: Task6GoldenTargetFailureCode,
+        detail: str | None = None,
+    ) -> None:
         self.code = code
+        self.detail = detail
         super().__init__(code)
 
 
@@ -284,11 +293,16 @@ class Task6GoldenCaseAttempt(_ClosedModel):
     case_id: Task6GoldenCaseId
     status: Task6GoldenCaseAttemptStatus
     failure_code: Task6GoldenTargetFailureCode | None = None
+    failure_detail: str | None = Field(
+        default=None, pattern=r"^[A-Za-z_][A-Za-z0-9_]{0,80}$"
+    )
 
     @model_validator(mode="after")
     def require_status_coherence(self) -> "Task6GoldenCaseAttempt":
         if (self.status == "failed") != (self.failure_code is not None):
             raise ValueError("case-attempt status is inconsistent")
+        if self.failure_detail is not None and self.status != "failed":
+            raise ValueError("failure detail is only valid for failed attempts")
         return self
 
 
@@ -1005,6 +1019,25 @@ def _failure_lineage(
     return Task6NoFailureLineage()
 
 
+def _observed_verification_reason(outcome: IncomeReviewOutcome) -> str | None:
+    """Reason implied by the verification status the workflow returned.
+
+    The comparison assigns ``consistent`` only with ``exact_match`` and
+    ``inconsistent`` only with ``income_values_inconsistent``
+    (``_compare_income_sources``). ``not_comparable`` can come from three
+    reasons, so it stays unobserved rather than guessed.
+    """
+
+    status = outcome.verification_status
+    if status is None:
+        return None
+    if status.value == "consistent":
+        return "exact_match"
+    if status.value == "inconsistent":
+        return "income_values_inconsistent"
+    return None
+
+
 def _observe(
     *,
     case_id: Task6GoldenCaseId,
@@ -1035,7 +1068,7 @@ def _observe(
                 if outcome.verification_status is not None
                 else None
             ),
-            verification_reason_code=None,
+            verification_reason_code=_observed_verification_reason(outcome),
             critic_status=(
                 outcome.critic_status.value if outcome.critic_status is not None else None
             ),
@@ -1070,8 +1103,11 @@ def _observe(
                 admission.reason_code not in {"privacy_violation", "schema_invalid"}
             ),
         )
-    except Exception:
-        raise Task6GoldenTargetError("observation_invalid") from None
+    except Exception as error:
+        raise Task6GoldenTargetError(
+            "observation_invalid",
+            detail=type(error).__name__,
+        ) from None
 
 
 def _run_case(
@@ -1102,8 +1138,11 @@ def _run_case(
             boundaries = nullcontext()
         with boundaries:
             outcome = orchestrator.review(local_case.review_input)  # type: ignore[arg-type]
-    except Exception:
-        raise Task6GoldenTargetError("execution_failed") from None
+    except Exception as error:
+        raise Task6GoldenTargetError(
+            "execution_failed",
+            detail=type(error).__name__,
+        ) from None
     latency_ms = (perf_counter_ns() - started) / 1_000_000
     spans = sink.spans
     admission = assess_task2_trace_admission(
@@ -1186,6 +1225,7 @@ def run_task6_golden(
                     case_id=local_case.case_id,
                     status="failed",
                     failure_code=error.code,
+                    failure_detail=error.detail,
                 )
             )
             continue
