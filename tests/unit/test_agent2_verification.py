@@ -749,6 +749,32 @@ def test_ollama_adapter_rejects_duplicate_decision_keys_without_echoing_output(
     assert captured.value.invalid_fields == ()
 
 
+def test_ollama_adapter_rejects_malformed_json_without_echoing_output(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sentinel = "PRIVATE-MALFORMED-OUTPUT-SENTINEL"
+
+    def generate_structured(
+        _model: OllamaModel,
+        task_name: str,
+        prompt: str,
+        response_schema: dict[str, Any],
+    ) -> str:
+        # Truncated object: json.loads must raise JSONDecodeError on this text.
+        return '{"decision":{"action":"complete","note":"' + sentinel
+
+    monkeypatch.setattr(OllamaModel, "generate_structured", generate_structured)
+    adapter = ProviderToolDecisionModel(OllamaModel(LocalModelSettings()))
+    context = IncomeVerificationAgent._decision_context(_request(), {}, [], 0)
+
+    with pytest.raises(InvalidToolDecisionError) as captured:
+        adapter.decide(context)
+
+    assert sentinel not in str(captured.value)
+    assert captured.value.reason is InvalidToolDecisionReason.MALFORMED_JSON
+    assert captured.value.invalid_fields == ()
+
+
 def test_agent2_ollama_adapter_rejects_unapproved_transport() -> None:
     class UnapprovedTransport:
         def generate_structured(
