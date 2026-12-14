@@ -19,7 +19,7 @@ import io
 import json
 from collections import Counter, defaultdict
 from collections.abc import Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
 from pathlib import Path
 from threading import RLock
@@ -84,6 +84,7 @@ from financial_reviewer.evals.trace_evaluation import (
     assess_task2_trace_admission,
 )
 from financial_reviewer.foundation.config import (
+    BedrockSettings,
     LocalModelSettings,
     UnsafeRuntimeConfigurationError,
     ensure_cloud_tracing_disabled,
@@ -1073,22 +1074,33 @@ def _observe(
         raise Task6GoldenTargetError("observation_invalid") from None
 
 
-def _run_case(local_case: _LocalCase, *, runtime_root: Path) -> Task6GoldenCaseRun:
+def _run_case(
+    local_case: _LocalCase,
+    *,
+    runtime_root: Path,
+    live_settings: LocalModelSettings | BedrockSettings | None = None,
+) -> Task6GoldenCaseRun:
+    """Run one case. Scripted by default; with ``live_settings`` the real model decides."""
+
     sink = _TraceSink()
     started = perf_counter_ns()
     try:
         orchestrator = IncomeReviewOrchestrator.local(
             runtime_root,
-            settings=LocalModelSettings(),
+            settings=live_settings if live_settings is not None else LocalModelSettings(),
             trace_sink=sink,
         )
-        agent2_adapter = orchestrator._workflow._verification_agent._decision_model
-        critic_adapter = orchestrator._workflow._critic_agent._decision_model
-        with _scripted_model_boundaries(
-            agent2_adapter,
-            critic_adapter,
-            local_case.driver,
-        ):
+        if live_settings is None:
+            agent2_adapter = orchestrator._workflow._verification_agent._decision_model
+            critic_adapter = orchestrator._workflow._critic_agent._decision_model
+            boundaries: AbstractContextManager[object] = _scripted_model_boundaries(
+                agent2_adapter,
+                critic_adapter,
+                local_case.driver,
+            )
+        else:
+            boundaries = nullcontext()
+        with boundaries:
             outcome = orchestrator.review(local_case.review_input)  # type: ignore[arg-type]
     except Exception:
         raise Task6GoldenTargetError("execution_failed") from None
@@ -1127,8 +1139,16 @@ def _run_case(local_case: _LocalCase, *, runtime_root: Path) -> Task6GoldenCaseR
     )
 
 
-def run_task6_golden(*, runtime_root: Path) -> Task6GoldenRunResult:
-    """Attempt, execute, and evaluate all 40 approved cases exactly once."""
+def run_task6_golden(
+    *,
+    runtime_root: Path,
+    live_settings: LocalModelSettings | BedrockSettings | None = None,
+) -> Task6GoldenRunResult:
+    """Attempt, execute, and evaluate all 40 approved cases exactly once.
+
+    Without ``live_settings`` the model decisions are scripted (the original
+    deterministic run). With it, the selected transport makes every decision.
+    """
 
     if not isinstance(runtime_root, Path):
         raise Task6GoldenTargetError("execution_failed")
@@ -1158,6 +1178,7 @@ def run_task6_golden(*, runtime_root: Path) -> Task6GoldenRunResult:
             case_run = _run_case(
                 local_case,
                 runtime_root=runtime_root / f"case_{index:02d}",
+                live_settings=live_settings,
             )
         except Task6GoldenTargetError as error:
             attempts.append(
