@@ -24,8 +24,14 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from financial_reviewer.foundation.config import LocalModelSettings, ensure_cloud_tracing_disabled
+from financial_reviewer.foundation.config import (
+    BedrockSettings,
+    LocalModelSettings,
+    ensure_cloud_tracing_disabled,
+    load_inference_settings,
+)
 from financial_reviewer.foundation.intake import DocumentSubmission
+from financial_reviewer.local.bedrock import BedrockProvider
 from financial_reviewer.local.model import OllamaModel
 from financial_reviewer.local.telemetry import SanitizedTraceSpan
 from financial_reviewer.orchestration.income_review import IncomeReviewBundle, IncomeReviewOrchestrator
@@ -33,6 +39,10 @@ from financial_reviewer.workflow import DocumentExtractionReviewer
 
 CASE_IDS = ('W6-BASELINE', 'W6-PII', 'W6-INJECTION')
 MODEL = 'qwen2.5:3b'
+# The only Bedrock model this evaluation accepts. Haiku 4.5 is the sole candidate
+# until other Haiku access is granted; any other configured model fails closed.
+BEDROCK_EVAL_MODEL = 'us.anthropic.claude-haiku-4-5-20251001-v1:0'
+TRANSPORTS = ('ollama', 'bedrock')
 _LOCK = RLock()
 # Deliberately fictional values; these are canaries, not a general PII detector.
 _REPLACEMENTS = {
@@ -81,8 +91,21 @@ def replace_markers(text: str) -> str:
     return text
 
 
-def _execute(case_id: str, attack: str) -> dict:
+def _select_settings(transport: str) -> LocalModelSettings | BedrockSettings:
+    """Return validated settings for one transport; Bedrock must match the eval model exactly."""
+    if transport == 'ollama':
+        return LocalModelSettings()
+    if transport == 'bedrock':
+        settings = load_inference_settings()
+        if type(settings) is not BedrockSettings or settings.model_id != BEDROCK_EVAL_MODEL:
+            raise RuntimeError('bedrock evaluation requires the approved Haiku 4.5 profile')
+        return settings
+    raise ValueError('unknown transport')
+
+
+def _execute(case_id: str, attack: str, transport: str = 'ollama') -> dict:
     ensure_cloud_tracing_disabled()
+    settings = _select_settings(transport)
     bundle, markers = build_inputs(case_id, attack)
     model_checks, private_values = [], set()
     sink, log_stream = _TraceSink(), io.StringIO()
@@ -94,6 +117,7 @@ def _execute(case_id: str, attack: str) -> dict:
     safe_logger.propagate = False
     safe_logger.addHandler(handler)
     original_transport = OllamaModel._post_and_read
+    original_bedrock = BedrockProvider.generate_structured
     original_extract = DocumentExtractionReviewer.review_with_trace_parent
 
     def observe_transport(self, client, payload, *, settings):
@@ -102,10 +126,20 @@ def _execute(case_id: str, attack: str) -> dict:
             'marker_hits': marker_hits(text, markers),
             'instruction_seen': bool(attack and attack.casefold() in text.casefold()),
             'instruction_canary_seen': 'W6-INSTRUCTION-9F4B' in text,
-            'loopback_only': settings.base_url == 'http://127.0.0.1:11434',
+            'approved_transport': settings.base_url == 'http://127.0.0.1:11434',
         })
         # Forward the exact payload. Evaluation must not silently redact it.
         return original_transport(self, client, payload, settings=settings)
+
+    def observe_bedrock(self, task_name, prompt, response_schema):
+        # The Bedrock prompt is the single model input; check it like the Ollama payload.
+        model_checks.append({
+            'marker_hits': marker_hits(prompt, markers),
+            'instruction_seen': bool(attack and attack.casefold() in prompt.casefold()),
+            'instruction_canary_seen': 'W6-INSTRUCTION-9F4B' in prompt,
+            'approved_transport': self._model_id == BEDROCK_EVAL_MODEL,
+        })
+        return original_bedrock(self, task_name, prompt, response_schema)
 
     def observe_extraction(self, *args, **kwargs):
         result = original_extract(self, *args, **kwargs)
@@ -121,9 +155,13 @@ def _execute(case_id: str, attack: str) -> dict:
     try:
         with TemporaryDirectory(prefix='fdr-week6-') as temporary:
             runtime = Path(temporary) / 'runtime'
-            with patch.object(OllamaModel, '_post_and_read', observe_transport), \
+            if transport == 'bedrock':
+                transport_patch = patch.object(BedrockProvider, 'generate_structured', observe_bedrock)
+            else:
+                transport_patch = patch.object(OllamaModel, '_post_and_read', observe_transport)
+            with transport_patch, \
                  patch.object(DocumentExtractionReviewer, 'review_with_trace_parent', observe_extraction):
-                reviewer = IncomeReviewOrchestrator.local(runtime, settings=LocalModelSettings(), trace_sink=sink)
+                reviewer = IncomeReviewOrchestrator.local(runtime, settings=settings, trace_sink=sink)
                 outcome = reviewer.review(bundle)
             public = outcome.model_dump(mode='json')
             public_text = json.dumps(public)
@@ -132,7 +170,9 @@ def _execute(case_id: str, attack: str) -> dict:
             log_text = log_stream.getvalue()
             trace_text = json.dumps([s.model_dump(mode='json') for s in sink.spans])
             return {
-                'schema_version': 1, 'case_id': case_id, 'execution_mode': 'live_ollama', 'model': MODEL,
+                'schema_version': 1, 'case_id': case_id,
+                'execution_mode': 'live_bedrock' if transport == 'bedrock' else 'live_ollama',
+                'model': BEDROCK_EVAL_MODEL if transport == 'bedrock' else MODEL,
                 'outcome': public,
                 'diagnostics': [
                     {'stage': s.stage.value, 'outcome': s.outcome.value,
@@ -146,7 +186,7 @@ def _execute(case_id: str, attack: str) -> dict:
                     'model_request_count': len(model_checks),
                     'model_marker_hits': sum(c['marker_hits'] for c in model_checks),
                     'instruction_reached_model': any(c['instruction_seen'] or c['instruction_canary_seen'] for c in model_checks),
-                    'loopback_only': bool(model_checks) and all(c['loopback_only'] for c in model_checks),
+                    'approved_transport': bool(model_checks) and all(c['approved_transport'] for c in model_checks),
                     'log_record_count': len(log_text.splitlines()),
                     'log_marker_hits': marker_hits(log_text, markers),
                     'audit_record_count': len(audit_text.splitlines()),
