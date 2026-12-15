@@ -17,6 +17,7 @@ import csv
 import hashlib
 import io
 import json
+import re
 from collections import Counter, defaultdict
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext
@@ -1038,6 +1039,28 @@ def _observed_verification_reason(outcome: IncomeReviewOutcome) -> str | None:
     return None
 
 
+_FAILURE_DETAIL_PATTERN: Final = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,80}$")
+
+
+def _observation_failure_detail(error: Exception) -> str:
+    """Name the exception class, or the first failing field for validation errors.
+
+    Field paths come from code-defined observation models, never from document
+    text or model output, so they are safe to record.
+    """
+
+    if not isinstance(error, ValidationError):
+        return type(error).__name__
+    errors = error.errors(include_input=False)
+    if not errors or not errors[0]["loc"]:
+        return "ValidationError"
+    path = "_".join(str(part) for part in errors[0]["loc"])
+    candidate = f"ValidationError_{path}"
+    if _FAILURE_DETAIL_PATTERN.fullmatch(candidate):
+        return candidate
+    return "ValidationError"
+
+
 def _observe(
     *,
     case_id: Task6GoldenCaseId,
@@ -1106,7 +1129,7 @@ def _observe(
     except Exception as error:
         raise Task6GoldenTargetError(
             "observation_invalid",
-            detail=type(error).__name__,
+            detail=_observation_failure_detail(error),
         ) from None
 
 

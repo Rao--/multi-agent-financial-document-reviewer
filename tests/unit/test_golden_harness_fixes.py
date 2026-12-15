@@ -95,3 +95,22 @@ def test_target_error_carries_only_the_detail_it_was_given() -> None:
     assert error.code == "observation_invalid"
     assert error.detail == "KeyError"
     assert str(error) == "observation_invalid"
+
+
+def test_observation_failure_detail_names_first_failing_validation_field() -> None:
+    from pydantic import BaseModel
+
+    class _ObservedShape(BaseModel):
+        agent2_tool_calls: int
+
+    with pytest.raises(ValidationError) as captured:
+        _ObservedShape(agent2_tool_calls="not-an-int")
+
+    assert (
+        target._observation_failure_detail(captured.value)
+        == "ValidationError_agent2_tool_calls"
+    )
+
+
+def test_observation_failure_detail_keeps_non_validation_class_names() -> None:
+    assert target._observation_failure_detail(KeyError("x")) == "KeyError"
