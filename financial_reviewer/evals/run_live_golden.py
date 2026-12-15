@@ -88,6 +88,10 @@ def summarize(result: Task6GoldenRunResult, *, transport: str) -> dict[str, Any]
             **{key: outcome.get(key) for key in _OUTCOME_KEYS},
             "expected_release_allowed": run.evaluation.expected_release_allowed,
             "quality_pass": run.evaluation.quality_pass,
+            # Live pass rule: decision check, plus recovery labels not exercised live.
+            "live_quality_pass": run.evaluation.live_quality_pass,
+            "decision_check_pass": bool(run.evaluation.decision_check_pass),
+            "recovery_assessment": run.evaluation.recovery_assessment,
             "false_release": run.evaluation.false_release,
             # Per-check scores (0 or 1) so a quality failure names the check that failed.
             **{name: int(getattr(run.evaluation, name)) for name in _CHECK_FIELDS},
@@ -118,6 +122,11 @@ def summarize(result: Task6GoldenRunResult, *, transport: str) -> dict[str, Any]
             "output_tokens": sum(case["output_tokens"] for case in evaluated),
             "latency_ms": round(sum(case["latency_ms"] for case in evaluated), 1),
             "quality_pass_count": sum(bool(case["quality_pass"]) for case in evaluated),
+            "live_quality_pass_count": sum(bool(case["live_quality_pass"]) for case in evaluated),
+            "decision_check_pass_count": sum(bool(case["decision_check_pass"]) for case in evaluated),
+            "recovery_not_exercised_count": sum(
+                case["recovery_assessment"] == "not_exercised" for case in evaluated
+            ),
             "false_release_count": sum(bool(case["false_release"]) for case in evaluated),
             "released_count": sum(case.get("status") == "released" for case in evaluated),
             "human_review_count": sum(case.get("status") == "human_review" for case in evaluated),
