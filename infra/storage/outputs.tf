@@ -7,3 +7,8 @@ output "documents_kms_key_arn" {
   description = "Customer-managed KMS key that encrypts the bucket."
   value       = aws_kms_key.documents.arn
 }
+
+output "audit_records_bucket_name" {
+  description = "Object Lock bucket for application audit records (governance mode, 60-day default retention)."
+  value       = aws_s3_bucket.audit_records.id
+}

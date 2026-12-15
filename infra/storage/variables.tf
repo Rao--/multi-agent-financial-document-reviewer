@@ -5,19 +5,19 @@ variable "aws_profile" {
 }
 
 variable "region" {
-  description = "Region of the document and audit bucket and its KMS key."
+  description = "Region of the buckets and the KMS key."
   type        = string
   default     = "us-east-1"
 }
 
 variable "noncurrent_version_retention_days" {
-  description = "How long overwritten or deleted object versions are kept before they expire."
+  description = "How long overwritten or deleted document versions are kept before they expire."
   type        = number
   default     = 30
 }
 
 variable "audit_record_retention_days" {
-  description = "How long application audit records under audit/ stay before they expire. Matches the CloudTrail retention."
+  description = "Object Lock default retention for audit records. Governance mode: normal users cannot delete or overwrite records until it ends."
   type        = number
-  default     = 365
+  default     = 60
 }

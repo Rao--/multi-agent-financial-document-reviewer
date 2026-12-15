@@ -22,7 +22,7 @@ resource "aws_kms_alias" "documents" {
   target_key_id = aws_kms_key.documents.key_id
 }
 
-# Documents (documents/ prefix) and application audit records (audit/ prefix).
+# Documents only. Audit records live in their own Object Lock bucket (audit_records.tf).
 resource "aws_s3_bucket" "documents" {
   bucket        = local.bucket_name
   force_destroy = false
@@ -85,18 +85,6 @@ resource "aws_s3_bucket_lifecycle_configuration" "documents" {
     }
   }
 
-  rule {
-    id     = "expire-audit-records"
-    status = "Enabled"
-
-    filter {
-      prefix = "audit/"
-    }
-
-    expiration {
-      days = var.audit_record_retention_days
-    }
-  }
 }
 
 # Reject any request that does not use TLS.
