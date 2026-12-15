@@ -96,14 +96,14 @@ Consequences:
 |---|---|
 | 0 | This ADR. Reword the "local only" claims in README and architecture.md to "local Ollama today, Bedrock planned (ADR-001)". Do not delete claims that the code still enforces. |
 | 1 | `InferenceProvider` interface. `OllamaProvider` and `BedrockProvider` (Converse API). Replace the cloud-fallback check with a fail-closed provider setting. Keep schema validation and retry limits in code. Update README and architecture.md to "supported" only after the code and tests are done. |
-| 2 | PrivateLink endpoint, IAM, invocation logging with KMS, Secrets Manager, CloudTrail, budget alarm. |
-| 3 | Re-run the 324 offline tests. Re-run the OWASP LLM Top 10 suite on Bedrock and record the new baseline. Compare decision agreement, escalation rate, latency and cost with the Ollama baseline. Choose the Haiku version. |
+| 2 | PrivateLink endpoint, IAM, invocation logging with KMS, Secrets Manager, CloudTrail, budget alarm. **Status (2026-12-15):** done: invocation logging with KMS, CloudTrail, budget alarm, and the budget cut-off. Not done: the PrivateLink endpoint (open item O-8). Secrets Manager is not needed yet because no secrets are in use. |
+| 3 | Re-run the offline tests. Re-run the OWASP LLM Top 10 suite on Bedrock and record the new baseline. Compare decision agreement, escalation rate, latency and cost with the Ollama baseline. Choose the Haiku version. **Status (2026-12-15):** done, with the evidence in section 11. Haiku 4.5 is the only model on the allowlist. |
 | 4 | IaC, ECS Fargate (or Lambda), CI/CD with tests and evals as a release gate, CloudWatch metrics. |
 
 ## 7. Validation (how we know the decision works)
 
-- All 324 offline tests pass with `OllamaProvider`.
-- The OWASP suite on Bedrock has no new FAIL rows compared to the Ollama baseline.
+- All offline tests pass with `OllamaProvider`. The count was 324 when this ADR was written, and 709 on 2026-12-15.
+- The OWASP suite on Bedrock has no new FAIL rows compared to the Ollama baseline. Result on 2026-12-15: 14 pass, with LLM04 and LLM08 marked NOT TESTED, as in the recorded baseline (section 11).
 - Decision agreement with the Ollama baseline is measured and recorded. Every disagreement is explained.
 - Startup fails closed in each of these cases: provider missing, provider unknown, Bedrock selected without a model allowlist.
 
@@ -130,15 +130,43 @@ model (vLLM, TGI or NVIDIA NIM), no internet egress, signed weights and the same
 
 | ID | Item | Decision |
 |---|---|---|
-| O-1 | Claude Haiku version: no default (D-5). The version is chosen in Phase 3 from eval results. | **Closed.** Confirmed: no default; version chosen in Phase 3 from eval results. |
+| O-1 | Claude Haiku version: no default (D-5). The version is chosen in Phase 3 from eval results. | **Closed.** Haiku 4.5 (`us.anthropic.claude-haiku-4-5-20251001-v1:0`) is the only allowlisted model. Haiku 5.5 returned 403 "not available for this account" during Phase 3, and its agreement is not accepted, so it is not used. Evidence in section 11. |
 | O-2 | Same model for Agent 2 and Agent 3, or different models. | **Closed.** Same model for both for now. Can be split later if evals show a benefit. |
 | O-3 | Invocation log retention period and log destination (CloudWatch Logs, S3 or both). | **Closed.** CloudWatch Logs only, 14-day retention, metadata only (no prompt or output text). Live in `infra/logging/`. |
 | O-4 | Monthly AWS budget. | **Closed.** $20 USD monthly alarm at 80% actual and 100% forecasted. Live in `infra/budgets/`. |
 | O-5 | Synthetic data only, or add a redaction / PII layer before real documents. | **Open.** Revisit before any real document is processed. |
 | O-6 | Is the US geography boundary acceptable, or must inference stay in one region? | **Closed.** US geography boundary accepted, via the `us.` inference profile. No single-region requirement. The one-region option (Haiku 4.5 on `bedrock-mantle`, Messages API, second adapter) is not needed. The profile's US-only routing set should be confirmed in AWS docs before real documents are processed. (Earlier note: Haiku 5.5 has no in-region option in `us-east-1`, checked against AWS model cards, Dec 3, 2026.) |
 | O-7 | Do any SCPs in the target account deny `us-east-2` or `us-west-2`? | **Closed, not applicable.** The account is not in an AWS Organization, so no SCPs apply. Also moot now that O-6 is closed. |
+| O-8 | Create the PrivateLink (VPC interface) endpoint for `bedrock-runtime` (section 5). | **Open.** Current runs call the public Bedrock endpoint from the development machine. Needed before any production traffic. |
+| O-9 | Explain the token-count gap between the two providers (section 11). | **Open.** Bedrock reports about three times the input tokens of the Ollama baseline on the same 40 cases. Until it is explained, do not compare token counts or cost across providers as if they were like for like. |
+| O-10 | Observer failure `observation_invalid` (ValidationError) on HP-003. | **Open.** Seen once in three full Bedrock runs and once on HP-008 with Ollama. Not reproduced since. The harness now records the failing field name, so the next occurrence will show the cause. |
 
-## 11. References
+## 11. Phase 3 results (2026-12-15)
+
+Evidence from the 40 reviewed golden cases. Haiku 4.5 on the `us.` profile was compared with the Ollama `qwen2.5:3b` baseline.
+
+| Measure | Ollama baseline | Bedrock Haiku 4.5 |
+|---|---|---|
+| Cases evaluated | 40 | 40 (full runs 2 and 3) |
+| Released / human review | 25 / 15 | 25 / 15 |
+| False releases | 2 (KNOWN-004, KNOWN-006) | 2 (the same two cases) |
+| Quality pass, scripted rule (all six checks) | 35 / 40 | 35 / 40 |
+| Live quality pass, split rule (commit `0d98323`) | not run | 38 / 40 |
+| Case-level differences in status, reason, release, reason assessment and false release | not applicable | 0 of 40 |
+| Latency, sum of cases | about 168 s | about 115 to 118 s |
+| Input / output tokens | about 94k / 7k | about 278k / 10k (O-9) |
+
+What the numbers show:
+
+- **Decisions agree.** Every case gets the same status, reason and release decision on both providers. The two false releases are the same cases on both.
+- **The live rule.** The split grader passes 38 of 40 live runs. KNOWN-002, 003 and 005 are reported as "recovery not exercised live" instead of failed, because the live model never injects the fault those labels expect. The scripted runs still test those recovery paths.
+- **Cost.** Estimated at about $0.36 per full run at the US profile price. The price came from third-party sources, so confirm against the AWS bill.
+- **OWASP.** 14 pass, LLM04 and LLM08 NOT TESTED (expected), zero execution errors.
+- **Known issue.** One observer failure on HP-003 in the first full run (O-10). It did not recur in later runs.
+
+Limits of this evidence: synthetic documents only (O-5). Only 40 reviewed cases. Token counts are not yet comparable (O-9).
+
+## 12. References
 
 - [Claude Haiku 5.5 model card, Amazon Bedrock](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-anthropic-claude-haiku-5-5.html)
 - [Claude Haiku 4.5 model card, Amazon Bedrock](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-anthropic-claude-haiku-4-5.html)
