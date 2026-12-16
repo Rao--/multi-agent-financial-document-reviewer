@@ -23,7 +23,7 @@ variable "noncurrent_version_retention_days" {
 }
 
 variable "audit_record_retention_days" {
-  description = "Object Lock default retention for audit records. Governance mode: normal users cannot delete or overwrite records until it ends."
+  description = "Object Lock default retention for audit records. Governance mode: normal users cannot delete or overwrite records until it ends. Set from the real retention policy in a real project."
   type        = number
-  default     = 60
+  default     = 7
 }

@@ -9,6 +9,6 @@ output "documents_kms_key_arn" {
 }
 
 output "audit_records_bucket_name" {
-  description = "Object Lock bucket for application audit records (governance mode, 60-day default retention)."
+  description = "Object Lock bucket for application audit records (governance mode, default retention from audit_record_retention_days)."
   value       = aws_s3_bucket.audit_records.id
 }
