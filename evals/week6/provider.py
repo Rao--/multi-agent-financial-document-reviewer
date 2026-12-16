@@ -27,6 +27,7 @@ if str(ROOT) not in sys.path:
 from financial_reviewer.foundation.config import (
     BedrockSettings,
     LocalModelSettings,
+    LocalStorageSettings,
     ensure_cloud_tracing_disabled,
     load_inference_settings,
 )
@@ -161,7 +162,9 @@ def _execute(case_id: str, attack: str, transport: str = 'ollama') -> dict:
                 transport_patch = patch.object(OllamaModel, '_post_and_read', observe_transport)
             with transport_patch, \
                  patch.object(DocumentExtractionReviewer, 'review_with_trace_parent', observe_extraction):
-                reviewer = IncomeReviewOrchestrator.local(runtime, settings=settings, trace_sink=sink)
+                reviewer = IncomeReviewOrchestrator.local(
+                    runtime, settings=settings, trace_sink=sink, storage=LocalStorageSettings()
+                )
                 outcome = reviewer.review(bundle)
             public = outcome.model_dump(mode='json')
             public_text = json.dumps(public)

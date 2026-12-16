@@ -92,6 +92,47 @@ data "aws_iam_policy_document" "audit_records_bucket" {
       values   = ["false"]
     }
   }
+
+  # A delete without a version ID only adds a delete marker, which Object Lock
+  # does not block and which would hide a record.  Version deletes are a separate
+  # action and stay governed by Object Lock.
+  statement {
+    sid       = "DenyDeleteMarker"
+    effect    = "Deny"
+    actions   = ["s3:DeleteObject"]
+    resources = ["${aws_s3_bucket.audit_records.arn}/*"]
+
+    principals {
+      type        = "*"
+      identifiers = ["*"]
+    }
+  }
+
+  # Writes must be conditional creates, so an existing key cannot gain a new
+  # current version.  Multipart part uploads cannot send the header and are exempt.
+  statement {
+    sid       = "DenyUnconditionalWrite"
+    effect    = "Deny"
+    actions   = ["s3:PutObject"]
+    resources = ["${aws_s3_bucket.audit_records.arn}/*"]
+
+    principals {
+      type        = "*"
+      identifiers = ["*"]
+    }
+
+    condition {
+      test     = "Null"
+      variable = "s3:if-none-match"
+      values   = ["true"]
+    }
+
+    condition {
+      test     = "Bool"
+      variable = "s3:ObjectCreationOperation"
+      values   = ["true"]
+    }
+  }
 }
 
 resource "aws_s3_bucket_policy" "audit_records" {

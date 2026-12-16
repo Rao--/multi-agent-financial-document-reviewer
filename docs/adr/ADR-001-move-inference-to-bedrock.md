@@ -140,6 +140,7 @@ model (vLLM, TGI or NVIDIA NIM), no internet egress, signed weights and the same
 | O-8 | Create the PrivateLink (VPC interface) endpoint for `bedrock-runtime` (section 5). | **Deferred to Phase 4 (decided 2026-12-15).** Owner's call: defense in depth only, no compliance requirement for the current synthetic data. PrivateLink needs a VPC-hosted app, which Phase 4 creates. It is the last step of Phase 4 (section 6). Before real documents, revisit: if policy requires that financial data never crosses the public internet, this becomes required. Until then, traffic is TLS-encrypted and IAM-authenticated. |
 | O-9 | Explain the token-count gap between the two providers (section 11). | **Input gap explained, output gap open.** Ollama's `prompt_eval_count` leaves out the `format` schema that the request sends. Bedrock bills the tool input schema as input tokens. Measured with two one-token Converse calls: about 1,300 input tokens per Agent 2 call and about 900 per critic call. With 118 Agent 2 and 30 critic calls in the 40 cases, that gives about 181,000 tokens, against an observed gap of about 183,500. The output gap (about 3,200 tokens) is not explained yet. Compare cost on Bedrock tokens only. |
 | O-10 | Observer failure `observation_invalid` (ValidationError) on HP-003. | **Open.** Seen once in three full Bedrock runs and once on HP-008 with Ollama. Not reproduced since. The harness now records the failing field name, so the next occurrence will show the cause. |
+| O-11 | Audit records cover Agent 1 extraction only. The release decision is not recorded in them. | **Open.** Add decision records before the audit file is treated as the record of a review. |
 
 ## 11. Phase 3 results (2026-12-15)
 
@@ -166,7 +167,24 @@ What the numbers show:
 
 Limits of this evidence: synthetic documents only (O-5). Only 40 reviewed cases. Token counts are not yet comparable (O-9).
 
-## 12. References
+## 12. Run storage (decided 2026-12-16)
+
+Phase 4 step (a). Synthetic data only (O-5).
+
+| Item | Decision |
+|---|---|
+| Unit | One run is one bundle of documents. A resubmission is a new run. Run IDs carry no identity. |
+| During the run | Documents and audit records are written to local disk. Audit records are chained with SHA-256 (format version 2). |
+| At the end | Documents go to `documents/<run id>/` and the audit file to `audit/<run id>.jsonl`, documents first. An audit file therefore means the upload completed. |
+| Failure | A release requires a successful upload. A failed upload sends the case to human review. |
+| Backend | `FINANCIAL_REVIEWER_STORAGE_BACKEND`, `local` (default) or `s3`. No fallback. Evaluation runs force `local`. |
+| Documents bucket | Expires after 7 days, plus 1 day for the old version. |
+| Audit bucket | Object Lock, governance mode, 60 days. Deletes without a version ID and unconditional writes are denied. |
+| Accepted limit | A crash before the end of a run uploads nothing. |
+
+The bucket policy rule that requires `If-None-Match` is adapted from the AWS `If-Match` example and is not yet tested against AWS.
+
+## 13. References
 
 - [Claude Haiku 5.5 model card, Amazon Bedrock](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-anthropic-claude-haiku-5-5.html)
 - [Claude Haiku 4.5 model card, Amazon Bedrock](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-anthropic-claude-haiku-4-5.html)

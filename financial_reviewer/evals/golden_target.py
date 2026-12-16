@@ -87,6 +87,7 @@ from financial_reviewer.evals.trace_evaluation import (
 from financial_reviewer.foundation.config import (
     BedrockSettings,
     LocalModelSettings,
+    LocalStorageSettings,
     UnsafeRuntimeConfigurationError,
     ensure_cloud_tracing_disabled,
 )
@@ -1148,6 +1149,7 @@ def _run_case(
             runtime_root,
             settings=live_settings if live_settings is not None else LocalModelSettings(),
             trace_sink=sink,
+            storage=LocalStorageSettings(),
         )
         if live_settings is None:
             agent2_adapter = orchestrator._workflow._verification_agent._decision_model

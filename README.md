@@ -86,7 +86,7 @@ flowchart LR
 ```
 
 Agents produce bounded findings; the deterministic final gate is the only
-component allowed to release a result. Sensitive evidence remains in local,
+component allowed to release a result. Sensitive evidence stays in private,
 run-scoped artifacts rather than callback-visible LangGraph state.
 
 ## Compiled LangGraph views
@@ -116,8 +116,9 @@ separate internal LangGraph.
 ## Security boundary
 
 - Only explicitly marked synthetic UTF-8 `.txt` documents are accepted.
-- Document bytes remain in a permission-restricted local store.
-- Agent 1's pay-stub, W-2, and bank-statement paths make no model call. The multi-agent income-review path sends Agents 2 and 3 to one provider chosen at startup: loopback Ollama, or Amazon Bedrock. Bedrock is implemented and offline-tested but not yet run live (ADR-001). No silent fallback between providers.
+- Document bytes are written to a permission-restricted local store. `FINANCIAL_REVIEWER_STORAGE_BACKEND` is `local` by default. With `s3` (and `FINANCIAL_REVIEWER_DOCUMENTS_BUCKET` and `FINANCIAL_REVIEWER_AUDIT_BUCKET`), each income review is one run: its documents and audit file are uploaded to S3 when it ends, and a release requires that upload to succeed. There is no fallback from `s3` to `local`. Evaluation runs always stay local.
+- Local audit records form a SHA-256 chain, so an edited, removed, or reordered record fails verification. They cover Agent 1 extraction only, not the release decision.
+- Agent 1's pay-stub, W-2, and bank-statement paths make no model call. The multi-agent income-review path sends Agents 2 and 3 to one provider chosen at startup: loopback Ollama, or Amazon Bedrock. Bedrock has been run live on the synthetic golden set (ADR-001). No silent fallback between providers.
 - Raw document text, model output, extracted values, and local correlation/document IDs never enter callback-visible LangGraph state.
 - Logs and local JSONL audit records accept only closed, typed operational metadata.
 - One random review trace links preflight, intake, storage, Agent 1 graph nodes,

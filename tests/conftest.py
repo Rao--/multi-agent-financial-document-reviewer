@@ -50,6 +50,18 @@ def default_inference_provider(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("FINANCIAL_REVIEWER_MODEL_PROVIDER", "ollama")
 
 
+@pytest.fixture(autouse=True)
+def local_storage_backend(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A developer's S3 settings must never make a test upload."""
+
+    for name in (
+        "FINANCIAL_REVIEWER_STORAGE_BACKEND",
+        "FINANCIAL_REVIEWER_DOCUMENTS_BUCKET",
+        "FINANCIAL_REVIEWER_AUDIT_BUCKET",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+
 @pytest.fixture
 def synthetic_pay_stub_text() -> str:
     return (

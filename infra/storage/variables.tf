@@ -10,10 +10,16 @@ variable "region" {
   default     = "us-east-1"
 }
 
-variable "noncurrent_version_retention_days" {
-  description = "How long overwritten or deleted document versions are kept before they expire."
+variable "document_retention_days" {
+  description = "How long an uploaded document stays current before it expires. Synthetic test data only."
   type        = number
-  default     = 30
+  default     = 7
+}
+
+variable "noncurrent_version_retention_days" {
+  description = "How long an expired or replaced document version is kept after that."
+  type        = number
+  default     = 1
 }
 
 variable "audit_record_retention_days" {

@@ -48,7 +48,10 @@ from financial_reviewer.evals.trace_evaluation import (
     assess_task2_trace_admission,
     trace_admission_audit_event,
 )
-from financial_reviewer.foundation.config import LocalModelSettings
+from financial_reviewer.foundation.config import (
+    LocalModelSettings,
+    LocalStorageSettings,
+)
 from financial_reviewer.foundation.handoffs import (
     CriticHandoffFailureCode,
     VerificationHandoffFailureCode,
@@ -361,6 +364,7 @@ def run_task2_one_case(
                 Path(runtime_root),
                 settings=local_settings,
                 trace_sink=sink,
+                storage=LocalStorageSettings(),
             )
             outcome = orchestrator.review(evaluation_case.bundle)
     except Exception:

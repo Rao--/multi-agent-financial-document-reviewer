@@ -594,10 +594,77 @@ def load_inference_settings(
 
 # Deliberately narrow aliases for callers that describe this object by its role.
 LocalOnlyModelConfig = LocalModelSettings
+_STORAGE_BACKEND_NAME: Final[str] = "FINANCIAL_REVIEWER_STORAGE_BACKEND"
+_DOCUMENTS_BUCKET_NAME: Final[str] = "FINANCIAL_REVIEWER_DOCUMENTS_BUCKET"
+_AUDIT_BUCKET_NAME: Final[str] = "FINANCIAL_REVIEWER_AUDIT_BUCKET"
+_S3_BUCKET_PATTERN: Final[str] = r"^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$"
+
+
+class LocalStorageSettings(BaseModel):
+    """Runs stay on local disk and nothing is uploaded."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    backend: Literal["local"] = "local"
+
+
+class S3StorageSettings(BaseModel):
+    """Each finished run is copied to two distinct S3 buckets."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    backend: Literal["s3"] = "s3"
+    documents_bucket: str = Field(pattern=_S3_BUCKET_PATTERN)
+    audit_bucket: str = Field(pattern=_S3_BUCKET_PATTERN)
+
+    @model_validator(mode="after")
+    def require_distinct_buckets(self) -> "S3StorageSettings":
+        if self.documents_bucket == self.audit_bucket:
+            raise ValueError("documents and audit records need separate buckets")
+        return self
+
+
+def load_storage_settings(
+    environ: Mapping[str, str] | None = None,
+) -> LocalStorageSettings | S3StorageSettings:
+    """Select run storage from the environment; ``local`` unless ``s3`` is named.
+
+    Inconsistent settings fail closed: ``s3`` never falls back to ``local``.
+    """
+
+    source = os.environ if environ is None else environ
+    backend = source.get(_STORAGE_BACKEND_NAME, "local")
+    bucket_names = [
+        name for name in (_DOCUMENTS_BUCKET_NAME, _AUDIT_BUCKET_NAME) if name in source
+    ]
+    if backend == "local":
+        if bucket_names:
+            raise UnsafeRuntimeConfigurationError(
+                "Bucket settings are not allowed with the local storage backend."
+            )
+        return LocalStorageSettings()
+    if backend != "s3":
+        raise UnsafeRuntimeConfigurationError(
+            "The storage backend is unknown: expected local or s3."
+        )
+    try:
+        return S3StorageSettings(
+            documents_bucket=source.get(_DOCUMENTS_BUCKET_NAME, ""),
+            audit_bucket=source.get(_AUDIT_BUCKET_NAME, ""),
+        )
+    except ValidationError:
+        raise UnsafeRuntimeConfigurationError(
+            "The s3 storage backend needs two valid, distinct bucket names."
+        ) from None
+
+
 __all__ = [
     "BedrockSettings",
     "DEFAULT_ALLOWED_MODELS",
     "LocalModelSettings",
+    "LocalStorageSettings",
+    "S3StorageSettings",
+    "load_storage_settings",
     "LocalOnlyModelConfig",
     "load_inference_settings",
     "SYNTHETIC_EVALUATION_LANGSMITH_PROJECT",

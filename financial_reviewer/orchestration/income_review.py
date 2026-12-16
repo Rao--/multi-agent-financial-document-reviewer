@@ -58,9 +58,12 @@ from financial_reviewer.agents.agent3_critic import (
 from financial_reviewer.foundation.config import (
     BedrockSettings,
     LocalModelSettings,
+    LocalStorageSettings,
+    S3StorageSettings,
     UnsafeRuntimeConfigurationError,
     ensure_cloud_tracing_disabled,
     load_inference_settings,
+    load_storage_settings,
 )
 from financial_reviewer.foundation.handoffs import (
     CrossDocumentIdentityGate,
@@ -83,7 +86,11 @@ from financial_reviewer.foundation.schemas import (
     WorkflowStatus,
 )
 from financial_reviewer.local.providers import build_inference_provider
-from financial_reviewer.local.run_upload import S3RunUploader, new_run_id
+from financial_reviewer.local.run_upload import (
+    S3RunUploader,
+    build_s3_client,
+    new_run_id,
+)
 from financial_reviewer.local.telemetry import (
     NoOpReviewTraceSink,
     ReviewTraceSession,
@@ -1221,6 +1228,7 @@ class IncomeReviewOrchestrator:
         *,
         settings: LocalModelSettings | BedrockSettings | None = None,
         trace_sink: ReviewTraceSink | None = None,
+        storage: LocalStorageSettings | S3StorageSettings | None = None,
         uploader: S3RunUploader | None = None,
     ) -> "IncomeReviewOrchestrator":
         """Construct all agents around one approved inference provider.
@@ -1228,9 +1236,24 @@ class IncomeReviewOrchestrator:
         Without explicit settings the provider comes from the environment via
         ``load_inference_settings``, which fails closed when none is selected.
         The extractor is deterministic and receives no provider.
+
+        ``storage`` selects where finished runs go; without it the environment
+        decides through ``load_storage_settings`` and defaults to local.  An
+        explicit ``uploader`` replaces that choice.
         """
 
+        if storage is not None and uploader is not None:
+            raise TypeError("give storage settings or an uploader, not both")
+
         selected = settings if settings is not None else load_inference_settings()
+        if uploader is None:
+            chosen = storage if storage is not None else load_storage_settings()
+            if type(chosen) is S3StorageSettings:
+                uploader = S3RunUploader(
+                    documents_bucket=chosen.documents_bucket,
+                    audit_bucket=chosen.audit_bucket,
+                    client=build_s3_client(),
+                )
         provider = build_inference_provider(selected)
         extractor = DocumentExtractionReviewer.local(root)
         verification_agent = IncomeVerificationAgent(

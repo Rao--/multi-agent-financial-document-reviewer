@@ -71,10 +71,14 @@ resource "aws_s3_bucket_lifecycle_configuration" "documents" {
   depends_on = [aws_s3_bucket_versioning.documents]
 
   rule {
-    id     = "expire-noncurrent-versions"
+    id     = "expire-documents"
     status = "Enabled"
 
     filter {}
+
+    expiration {
+      days = var.document_retention_days
+    }
 
     noncurrent_version_expiration {
       noncurrent_days = var.noncurrent_version_retention_days

@@ -67,6 +67,7 @@ from financial_reviewer.evals.trace_evaluation import (
     TraceAdmissionRecord,
     assess_task2_trace_admission,
 )
+from financial_reviewer.foundation.config import LocalStorageSettings
 from financial_reviewer.foundation.handoffs import (
     CriticHandoffFailureCode,
     VerificationHandoffFailureCode,
@@ -1893,8 +1894,10 @@ def _install_runner_review(
         *,
         settings: object,
         trace_sink: BufferedSanitizedTraceSink,
+        storage: object,
     ) -> FakeOrchestrator:
         assert root.name.startswith("financial-reviewer-task2-")
+        assert storage == LocalStorageSettings()
         return FakeOrchestrator(trace_sink)
 
     monkeypatch.setattr(

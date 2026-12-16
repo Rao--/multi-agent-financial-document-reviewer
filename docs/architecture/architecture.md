@@ -4,10 +4,11 @@
 
 This project reviews synthetic local financial documents and releases only a
 validated, evidence-grounded review result. It does not approve credit, claims,
-or other financial decisions. Document content and PII remain local today, and model
-inference goes to one provider chosen at startup: loopback Ollama, or Amazon
-Bedrock, which is implemented and offline-tested but not yet run live (ADR-001).
-There is no silent fallback between providers.
+or other financial decisions. Model inference goes to one provider chosen at
+startup: loopback Ollama, or Amazon Bedrock (ADR-001). Run storage is `local` by
+default; with the `s3` backend each finished income review is uploaded to AWS in
+`us-east-1`, and a release requires that upload to succeed (ADR-001 section 12).
+There is no silent fallback between providers or storage backends.
 
 ## High-level flow
 
