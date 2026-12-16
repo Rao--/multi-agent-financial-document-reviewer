@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 from pathlib import Path
 
 import botocore.session
@@ -82,19 +83,46 @@ def test_documents_upload_first_and_the_audit_file_last(tmp_path: Path) -> None:
         stub.assert_no_pending_responses()
 
 
-def test_an_existing_object_fails_and_the_audit_file_is_not_written(
+def _refuse_as_existing(stub: Stubber, stored: bytes) -> None:
+    stub.add_client_error(
+        "put_object", service_error_code="PreconditionFailed", http_status_code=412
+    )
+    stub.add_response("get_object", {"Body": io.BytesIO(stored)})
+
+
+def test_an_existing_different_object_fails_and_the_audit_file_is_not_written(
     tmp_path: Path,
 ) -> None:
     client = _client()
     with Stubber(client) as stub:
-        # Only one call is stubbed: a second call would raise a different error.
-        stub.add_client_error(
-            "put_object", service_error_code="PreconditionFailed", http_status_code=412
-        )
+        # No further call is stubbed: another write would raise a different error.
+        _refuse_as_existing(stub, b"something else")
         with pytest.raises(RunUploadError) as captured:
             _uploader(client).upload(new_run_id(), _run_directory(tmp_path))
         stub.assert_no_pending_responses()
     assert str(captured.value) == "storage_upload_failed"
+
+
+def test_a_refused_retry_succeeds_when_the_stored_bytes_match(tmp_path: Path) -> None:
+    run_id, client, run_root = new_run_id(), _client(), _run_directory(tmp_path)
+    document = next((run_root / "documents").glob("*/doc_*.txt")).read_bytes()
+    audit = (run_root / "audit" / "events.jsonl").read_bytes()
+    with Stubber(client) as stub:
+        _refuse_as_existing(stub, document)
+        _refuse_as_existing(stub, audit)
+        _uploader(client).upload(run_id, run_root)
+        stub.assert_no_pending_responses()
+
+
+@pytest.mark.parametrize("stored", [b"", b"SYNTHETIC TEST DOCUMENT and more"])
+def test_a_shorter_or_longer_stored_object_is_not_a_match(
+    tmp_path: Path, stored: bytes
+) -> None:
+    client = _client()
+    with Stubber(client) as stub:
+        _refuse_as_existing(stub, stored)
+        with pytest.raises(RunUploadError):
+            _uploader(client).upload(new_run_id(), _run_directory(tmp_path))
 
 
 @pytest.mark.parametrize("damage", ["broken_audit", "unexpected_file", "bad_run_id"])

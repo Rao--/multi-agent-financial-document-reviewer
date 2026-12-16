@@ -119,16 +119,28 @@ class S3RunUploader:
             raise RunUploadError() from None
 
     def _create(self, bucket: str, key: str, body: bytes, content_type: str) -> None:
-        """Create one new object; an existing key is a failure, never replaced."""
+        """Create one new object; an existing key is never replaced.
 
-        self._client.put_object(
-            Bucket=bucket,
-            Key=key,
-            Body=body,
-            ContentType=content_type,
-            IfNoneMatch="*",
-            ChecksumAlgorithm="SHA256",
-        )
+        If S3 stored a write but the reply was lost, the automatic retry is
+        refused because the key exists.  That counts as success only when the
+        stored bytes are exactly the bytes being written.
+        """
+
+        try:
+            self._client.put_object(
+                Bucket=bucket,
+                Key=key,
+                Body=body,
+                ContentType=content_type,
+                IfNoneMatch="*",
+                ChecksumAlgorithm="SHA256",
+            )
+        except ClientError as error:
+            if error.response.get("Error", {}).get("Code") != "PreconditionFailed":
+                raise
+            stored = self._client.get_object(Bucket=bucket, Key=key)["Body"]
+            if stored.read(len(body) + 1) != body:
+                raise RunUploadError() from None
 
 
 def _read_regular_file(path: Path, limit: int) -> bytes:
