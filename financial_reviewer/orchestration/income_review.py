@@ -85,6 +85,10 @@ from financial_reviewer.foundation.schemas import (
     ValidatedExtraction,
     WorkflowStatus,
 )
+from financial_reviewer.local.observability import (
+    SafeEventMetadata,
+    new_correlation_id,
+)
 from financial_reviewer.local.providers import build_inference_provider
 from financial_reviewer.local.run_upload import (
     S3RunUploader,
@@ -108,6 +112,7 @@ from financial_reviewer.workflow import DocumentExtractionReviewer
 # ceiling protects orchestration from an accidental future cycle; both agents'
 # internal model/tool bounds remain independently enforced.
 INCOME_REVIEW_GRAPH_RECURSION_LIMIT = 10
+INCOME_REVIEW_WORKFLOW_VERSION = "financial-income-review-s3.3"
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -126,6 +131,7 @@ class IncomeReviewFailureCode(str, Enum):
     UNSAFE_CONFIGURATION = "unsafe_configuration"
     INTERNAL_FAILURE = "internal_failure"
     STORAGE_UPLOAD_FAILED = "storage_upload_failed"
+    AUDIT_WRITE_FAILED = "audit_write_failed"
 
 
 class IncomeReviewReasonCode(str, Enum):
@@ -416,6 +422,7 @@ class _IncomeReviewArtifacts:
     verification_result: IncomeVerificationResult | None = field(default=None, repr=False)
     critic_request: CriticReviewRequest | None = field(default=None, repr=False)
     critic_result: CriticResult | None = field(default=None, repr=False)
+    document_correlation_ids: tuple[str, ...] = field(default=(), repr=False)
 
 
 class _IncomeReviewGraph:
@@ -453,8 +460,13 @@ class _IncomeReviewGraph:
         *,
         trace_session: ReviewTraceSession,
         review_trace_span: ReviewTraceSpan,
+        document_correlation_ids: list[str] | None = None,
     ) -> IncomeReviewOutcome:
-        """Run one bundle and delete every private artifact on all exit paths."""
+        """Run one bundle and delete every private artifact on all exit paths.
+
+        ``document_correlation_ids`` receives the opaque per-document IDs; they
+        never enter graph state.
+        """
 
         run_token = f"run_{uuid4().hex}"
         artifact = _IncomeReviewArtifacts(
@@ -480,6 +492,8 @@ class _IncomeReviewGraph:
         except Exception:
             return _human_review_outcome(IncomeReviewFailureCode.INTERNAL_FAILURE)
         finally:
+            if document_correlation_ids is not None:
+                document_correlation_ids.extend(artifact.document_correlation_ids)
             with self._artifact_lock:
                 self._artifacts.pop(run_token, None)
 
@@ -712,6 +726,9 @@ class _IncomeReviewGraph:
                 "upstream_failure_codes": (FailureCode.INTERNAL_FAILURE,),
             }
 
+        artifact.document_correlation_ids = tuple(
+            outcome.correlation_id for outcome in outcomes
+        )
         document_types = tuple(outcome.document_type for outcome in outcomes)
         upstream_failures = tuple(
             outcome.failure_code
@@ -1191,6 +1208,7 @@ class IncomeReviewOrchestrator:
         trace_sink: ReviewTraceSink | None = None,
         uploader: S3RunUploader | None = None,
         runs_root: Path | None = None,
+        model_version: str | None = None,
     ) -> None:
         """Reject alternate production components at the orchestration boundary."""
 
@@ -1212,6 +1230,8 @@ class IncomeReviewOrchestrator:
             raise TypeError("a run uploader and a runs directory go together")
         self._uploader = uploader
         self._runs_root = runs_root
+        self._extractor = extractor
+        self._model_version = model_version
         self._verification_agent = verification_agent
         self._critic_agent = critic_agent
         self._trace_sink = trace_sink or NoOpReviewTraceSink()
@@ -1267,6 +1287,11 @@ class IncomeReviewOrchestrator:
             trace_sink=trace_sink,
             uploader=uploader,
             runs_root=None if uploader is None else root / "runs",
+            model_version=(
+                selected.model_id
+                if type(selected) is BedrockSettings
+                else selected.model
+            ),
         )
 
     @property
@@ -1309,10 +1334,15 @@ class IncomeReviewOrchestrator:
             return outcome
         validation_span.finish(TraceSpanOutcome.ACCEPTED)
         if self._uploader is None:
+            correlation_ids: list[str] = []
             outcome = self._workflow.invoke(
                 validated,
                 trace_session=trace_session,
                 review_trace_span=review_span,
+                document_correlation_ids=correlation_ids,
+            )
+            outcome = self._record_decision(
+                self._extractor, outcome, correlation_ids, run_id=None
             )
         else:
             outcome = self._review_and_upload(
@@ -1336,7 +1366,10 @@ class IncomeReviewOrchestrator:
             causes = (cause,)
         else:
             causes = trace_session.causes
-        if outcome.failure_code is IncomeReviewFailureCode.STORAGE_UPLOAD_FAILED:
+        if outcome.failure_code in {
+            IncomeReviewFailureCode.STORAGE_UPLOAD_FAILED,
+            IncomeReviewFailureCode.AUDIT_WRITE_FAILED,
+        }:
             upload_cause = SanitizedTraceCause(
                 origin_stage=TraceStage.FINANCIAL_REVIEW,
                 kind=TraceCauseKind.TECHNICAL_FAILURE,
@@ -1371,27 +1404,90 @@ class IncomeReviewOrchestrator:
         run_root = self._runs_root / run_id
         try:
             self._runs_root.mkdir(mode=0o700, exist_ok=True)
+            extractor = DocumentExtractionReviewer.local(run_root)
             workflow = _IncomeReviewGraph(
-                DocumentExtractionReviewer.local(run_root),
+                extractor,
                 self._verification_agent,
                 self._critic_agent,
             )
         except Exception:
             return _human_review_outcome(IncomeReviewFailureCode.INTERNAL_FAILURE)
+        correlation_ids: list[str] = []
         outcome = workflow.invoke(
             bundle,
             trace_session=trace_session,
             review_trace_span=review_trace_span,
+            document_correlation_ids=correlation_ids,
+        )
+        outcome = self._record_decision(
+            extractor, outcome, correlation_ids, run_id=run_id
         )
         try:
             self._uploader.upload(run_id, run_root)
         except Exception:
             _LOGGER.warning("storage_upload_failed run_id=%s", run_id)
             if outcome.status is WorkflowStatus.RELEASED:
+                # The local file already says released, so record the change.
                 outcome = _human_review_outcome(
                     IncomeReviewFailureCode.STORAGE_UPLOAD_FAILED
                 )
+                self._append_decision(extractor, outcome, correlation_ids, run_id)
         return outcome.model_copy(update={"run_id": run_id})
+
+    def _record_decision(
+        self,
+        extractor: DocumentExtractionReviewer,
+        outcome: IncomeReviewOutcome,
+        correlation_ids: list[str],
+        *,
+        run_id: str | None,
+    ) -> IncomeReviewOutcome:
+        """Write the decision record; no result is released without one."""
+
+        if self._append_decision(extractor, outcome, correlation_ids, run_id):
+            return outcome
+        if outcome.status is WorkflowStatus.RELEASED:
+            return _human_review_outcome(IncomeReviewFailureCode.AUDIT_WRITE_FAILED)
+        return outcome
+
+    def _append_decision(
+        self,
+        extractor: DocumentExtractionReviewer,
+        outcome: IncomeReviewOutcome,
+        correlation_ids: list[str],
+        run_id: str | None,
+    ) -> bool:
+        """Append one closed record of the decision to the review's audit file."""
+
+        released = outcome.status is WorkflowStatus.RELEASED
+        try:
+            metadata = SafeEventMetadata(
+                correlation_id=new_correlation_id(),
+                component="workflow",
+                action="release_approved" if released else "human_review_required",
+                status="succeeded" if released else "human_review",
+                run_id=run_id,
+                document_correlation_ids=tuple(correlation_ids) or None,
+                final_status="released" if released else "human_review",
+                final_reason_code=(
+                    outcome.final_reason_code.value
+                    if outcome.final_reason_code is not None
+                    else None
+                ),
+                review_failure_code=(
+                    outcome.failure_code.value
+                    if outcome.failure_code is not None
+                    else None
+                ),
+                model_version=self._model_version,
+                workflow_version=INCOME_REVIEW_WORKFLOW_VERSION,
+            )
+            recorded = extractor.record_review_decision(metadata)
+        except Exception:
+            recorded = False
+        if not recorded:
+            _LOGGER.warning("audit_write_failed")
+        return recorded
 
 
 def _human_review_outcome(

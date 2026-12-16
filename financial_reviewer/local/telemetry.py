@@ -87,6 +87,7 @@ TelemetryReasonCode = Literal[
     "critic_failed",
     "final_gate_failed",
     "storage_upload_failed",
+    "audit_write_failed",
     "invalid_extraction_count",
     "duplicate_document",
     "unguarded_extraction",

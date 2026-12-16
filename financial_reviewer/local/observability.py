@@ -152,6 +152,29 @@ Action = Literal[
     "trace_admission_assessed",
     "report_generated",
 ]
+# Mirrors IncomeReviewReasonCode and IncomeReviewFailureCode; a test keeps them equal.
+DecisionReasonCode = Literal[
+    "consistent_income_grounded",
+    "identity_mismatch",
+    "income_inconsistent",
+    "income_not_comparable",
+    "insufficient_evidence",
+    "processing_failure",
+]
+ReviewFailureCode = Literal[
+    "invalid_bundle",
+    "extraction_failed",
+    "identity_gate_failed",
+    "handoff_failed",
+    "verification_failed",
+    "critic_handoff_failed",
+    "critic_failed",
+    "final_gate_failed",
+    "unsafe_configuration",
+    "internal_failure",
+    "storage_upload_failed",
+    "audit_write_failed",
+]
 EventStatus = Literal[
     "started",
     "succeeded",
@@ -395,6 +418,14 @@ class SafeEventMetadata(_StrictModel):
     model_version: SafeVersion | None = None
     extraction_schema_version: SafeVersion | None = None
     workflow_version: SafeVersion | None = None
+    # Income-review decision records only.
+    run_id: Annotated[str, Field(pattern=r"^run_[0-9a-f]{32}$")] | None = None
+    document_correlation_ids: (
+        Annotated[tuple[CorrelationId, ...], Field(max_length=2)] | None
+    ) = None
+    final_status: Literal["released", "human_review"] | None = None
+    final_reason_code: DecisionReasonCode | None = None
+    review_failure_code: ReviewFailureCode | None = None
 
     @model_validator(mode="after")
     def require_sanitized_failure_code(self) -> SafeEventMetadata:

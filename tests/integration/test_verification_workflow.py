@@ -5,6 +5,7 @@ from __future__ import annotations
 import socket
 from collections import Counter
 from pathlib import Path
+from typing import get_args
 
 import pytest
 
@@ -58,7 +59,14 @@ from financial_reviewer.local.telemetry import (
     TraceSpanOutcome,
     TraceStage,
 )
+from financial_reviewer.local.observability import (
+    DecisionReasonCode,
+    LocalJsonlAuditStore,
+    ReviewFailureCode,
+    SafeEventMetadata,
+)
 from financial_reviewer.local.run_upload import S3RunUploader
+from financial_reviewer.workflow import DocumentExtractionReviewer
 from financial_reviewer.orchestration.income_review import (
     IncomeReviewBundle,
     IncomeReviewFailureCode,
@@ -1449,3 +1457,117 @@ def test_a_review_without_an_uploader_has_no_run_id(
 
     assert outcome.status is WorkflowStatus.RELEASED
     assert outcome.run_id is None
+
+
+def _decision_records(audit_path: Path) -> list[SafeEventMetadata]:
+    """Return the review's decision records from a verified audit file."""
+
+    return [
+        record.metadata
+        for record in LocalJsonlAuditStore(audit_path).list_records()
+        if record.metadata.final_status is not None
+    ]
+
+
+def test_released_review_writes_one_decision_record(
+    tmp_path: Path,
+    synthetic_pay_stub_text: str,
+    synthetic_w2_text: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_happy_decisions(monkeypatch)
+    _install_compatible_critic_decisions(monkeypatch)
+    runtime = tmp_path / "recorded"
+    orchestrator = IncomeReviewOrchestrator.local(runtime)
+
+    orchestrator.review(_bundle(synthetic_pay_stub_text, synthetic_w2_text))
+
+    (decision,) = _decision_records(runtime / "audit" / "events.jsonl")
+    assert decision.action == "release_approved"
+    assert decision.final_status == "released"
+    assert decision.final_reason_code == "consistent_income_grounded"
+    assert decision.review_failure_code is None
+    assert decision.run_id is None
+    assert decision.model_version == "qwen2.5:3b"
+    assert len(set(decision.document_correlation_ids)) == 2
+    extraction_ids = {
+        record.metadata.correlation_id
+        for record in LocalJsonlAuditStore(
+            runtime / "audit" / "events.jsonl"
+        ).list_records()
+    }
+    assert set(decision.document_correlation_ids) <= extraction_ids
+
+
+def test_human_review_is_recorded_with_its_reason(
+    tmp_path: Path,
+    synthetic_pay_stub_text: str,
+    synthetic_w2_text: str,
+) -> None:
+    other_person = synthetic_w2_text.replace(
+        "SYNTHETIC PERSON ALPHA", "SYNTHETIC PERSON BETA"
+    )
+    runtime = tmp_path / "mismatch"
+    orchestrator = IncomeReviewOrchestrator.local(runtime)
+
+    outcome = orchestrator.review(_bundle(synthetic_pay_stub_text, other_person))
+
+    (decision,) = _decision_records(runtime / "audit" / "events.jsonl")
+    assert outcome.status is WorkflowStatus.HUMAN_REVIEW
+    assert decision.action == "human_review_required"
+    assert decision.final_reason_code == "identity_mismatch"
+    assert decision.review_failure_code == "identity_gate_failed"
+
+
+def test_no_release_when_the_decision_cannot_be_recorded(
+    tmp_path: Path,
+    synthetic_pay_stub_text: str,
+    synthetic_w2_text: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_happy_decisions(monkeypatch)
+    _install_compatible_critic_decisions(monkeypatch)
+    monkeypatch.setattr(
+        DocumentExtractionReviewer, "record_review_decision", lambda self, _: False
+    )
+    sink = _CapturingTraceSink()
+    orchestrator = IncomeReviewOrchestrator.local(tmp_path / "unrecorded", trace_sink=sink)
+
+    outcome = orchestrator.review(_bundle(synthetic_pay_stub_text, synthetic_w2_text))
+
+    assert outcome.status is WorkflowStatus.HUMAN_REVIEW
+    assert outcome.release_allowed is False
+    assert outcome.failure_code is IncomeReviewFailureCode.AUDIT_WRITE_FAILED
+    root = next(span for span in sink.spans if span.parent_span_id is None)
+    assert "audit_write_failed" in root.model_dump_json()
+
+
+def test_failed_upload_leaves_a_second_record_that_corrects_the_first(
+    tmp_path: Path,
+    synthetic_pay_stub_text: str,
+    synthetic_w2_text: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_happy_decisions(monkeypatch)
+    _install_compatible_critic_decisions(monkeypatch)
+    runtime = tmp_path / "corrected"
+    orchestrator = _uploading_orchestrator(runtime, _RecordingS3Client(refuse=True))
+
+    outcome = orchestrator.review(_bundle(synthetic_pay_stub_text, synthetic_w2_text))
+
+    first, second = _decision_records(
+        runtime / "runs" / outcome.run_id / "audit" / "events.jsonl"
+    )
+    assert first.final_status == "released"
+    assert second.final_status == "human_review"
+    assert second.review_failure_code == "storage_upload_failed"
+    assert first.run_id == second.run_id == outcome.run_id
+
+
+def test_record_vocabularies_match_the_orchestration_enums() -> None:
+    assert set(get_args(DecisionReasonCode)) == {
+        item.value for item in IncomeReviewReasonCode
+    }
+    assert set(get_args(ReviewFailureCode)) == {
+        item.value for item in IncomeReviewFailureCode
+    }

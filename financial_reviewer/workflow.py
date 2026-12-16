@@ -1324,6 +1324,18 @@ class DocumentExtractionReviewer:
         )
         return outcome
 
+    def record_review_decision(self, metadata: SafeEventMetadata) -> bool:
+        """Append one closed decision record and verify it was persisted."""
+
+        try:
+            event = PIISafeStructuredLogger.emit(self._logger, metadata)
+            return event.metadata == metadata and _append_verified_local_audit(
+                self._audit,
+                event,
+            )
+        except Exception:
+            return False
+
     def review_with_trace_parent(
         self,
         submission: DocumentSubmission | Mapping[str, Any],
