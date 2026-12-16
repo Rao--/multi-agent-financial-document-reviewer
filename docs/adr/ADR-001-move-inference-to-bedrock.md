@@ -182,7 +182,15 @@ Phase 4 step (a). Synthetic data only (O-5).
 | Audit bucket | Object Lock, governance mode, 60 days. Deletes without a version ID and unconditional writes are denied. |
 | Accepted limit | A crash before the end of a run uploads nothing. |
 
-The bucket policy rule that requires `If-None-Match` is adapted from the AWS `If-Match` example and is not yet tested against AWS.
+The bucket policy rule that requires `If-None-Match` is adapted from the AWS `If-Match` example.
+
+Live test on 2026-12-16 (one synthetic review, local Ollama, run `run_f1f2a4a264e040139869b8d0d5c816fc`):
+
+- The review was released. Two documents and one audit file of 24 records reached S3, encrypted with the KMS key and identical to the local copies.
+- The downloaded audit file passed chain verification.
+- A write without `If-None-Match` was refused (403). A conditional write over the existing key was refused (412). The audit bucket still held one version and no delete markers.
+- Not checked: the retention date on the object itself, which needs `s3:GetObjectRetention`. The bucket default is governance mode, 60 days.
+- Not tested: the delete-marker rule, because the app user has no delete permission.
 
 ## 13. References
 
