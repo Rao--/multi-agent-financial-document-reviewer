@@ -58,6 +58,7 @@ from financial_reviewer.local.telemetry import (
     TraceSpanOutcome,
     TraceStage,
 )
+from financial_reviewer.local.run_upload import S3RunUploader
 from financial_reviewer.orchestration.income_review import (
     IncomeReviewBundle,
     IncomeReviewFailureCode,
@@ -1353,3 +1354,98 @@ def test_outer_graph_state_contains_only_callback_safe_control_fields() -> None:
         "correlation_id",
         "document_id",
     }
+
+
+class _RecordingS3Client:
+    """Stand-in for the S3 client: records keys and can refuse every write."""
+
+    def __init__(self, *, refuse: bool = False) -> None:
+        self.refuse = refuse
+        self.keys: list[str] = []
+
+    def put_object(self, **request: object) -> None:
+        if self.refuse:
+            raise OSError("write refused")
+        self.keys.append(str(request["Key"]))
+
+
+def _uploading_orchestrator(
+    root: Path,
+    client: _RecordingS3Client,
+    trace_sink: _CapturingTraceSink | None = None,
+) -> IncomeReviewOrchestrator:
+    return IncomeReviewOrchestrator.local(
+        root,
+        trace_sink=trace_sink,
+        uploader=S3RunUploader(
+            documents_bucket="documents-test",
+            audit_bucket="audit-test",
+            client=client,
+        ),
+    )
+
+
+def test_each_review_is_its_own_uploaded_run(
+    tmp_path: Path,
+    synthetic_pay_stub_text: str,
+    synthetic_w2_text: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two reviews give two run IDs, two folders, and two audit files."""
+
+    _install_happy_decisions(monkeypatch)
+    _install_compatible_critic_decisions(monkeypatch)
+    client = _RecordingS3Client()
+    orchestrator = _uploading_orchestrator(tmp_path / "uploading", client)
+    bundle = _bundle(synthetic_pay_stub_text, synthetic_w2_text)
+
+    first = orchestrator.review(bundle)
+    second = orchestrator.review(bundle)
+
+    assert first.status is second.status is WorkflowStatus.RELEASED
+    assert first.run_id is not None and first.run_id != second.run_id
+    for outcome, keys in ((first, client.keys[:3]), (second, client.keys[3:])):
+        assert [key.startswith(f"documents/{outcome.run_id}/") for key in keys[:2]] == [
+            True,
+            True,
+        ]
+        assert keys[2] == f"audit/{outcome.run_id}.jsonl"
+
+
+def test_a_failed_upload_sends_a_releasable_review_to_human_review(
+    tmp_path: Path,
+    synthetic_pay_stub_text: str,
+    synthetic_w2_text: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_happy_decisions(monkeypatch)
+    _install_compatible_critic_decisions(monkeypatch)
+    sink = _CapturingTraceSink()
+    orchestrator = _uploading_orchestrator(
+        tmp_path / "refused", _RecordingS3Client(refuse=True), sink
+    )
+
+    outcome = orchestrator.review(_bundle(synthetic_pay_stub_text, synthetic_w2_text))
+
+    assert outcome.status is WorkflowStatus.HUMAN_REVIEW
+    assert outcome.release_allowed is False
+    assert outcome.failure_code is IncomeReviewFailureCode.STORAGE_UPLOAD_FAILED
+    assert outcome.run_id is not None
+    root = next(span for span in sink.spans if span.parent_span_id is None)
+    assert "storage_upload_failed" in root.model_dump_json()
+
+
+def test_a_review_without_an_uploader_has_no_run_id(
+    tmp_path: Path,
+    synthetic_pay_stub_text: str,
+    synthetic_w2_text: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_happy_decisions(monkeypatch)
+    _install_compatible_critic_decisions(monkeypatch)
+    orchestrator = IncomeReviewOrchestrator.local(tmp_path / "local_only")
+
+    outcome = orchestrator.review(_bundle(synthetic_pay_stub_text, synthetic_w2_text))
+
+    assert outcome.status is WorkflowStatus.RELEASED
+    assert outcome.run_id is None

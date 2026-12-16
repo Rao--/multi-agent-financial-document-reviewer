@@ -21,6 +21,7 @@ What it deliberately does not own:
 
 from __future__ import annotations
 
+import logging
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -30,7 +31,7 @@ from typing import Annotated, Literal, Mapping, TypedDict
 from uuid import uuid4
 
 from langgraph.graph import END, START, StateGraph
-from pydantic import ConfigDict, Field, StrictBool, StrictInt, model_validator
+from pydantic import ConfigDict, Field, StrictBool, StrictInt, StrictStr, model_validator
 
 from financial_reviewer.agents.agent2_verification import (
     MAX_INVALID_DECISIONS,
@@ -82,6 +83,7 @@ from financial_reviewer.foundation.schemas import (
     WorkflowStatus,
 )
 from financial_reviewer.local.providers import build_inference_provider
+from financial_reviewer.local.run_upload import S3RunUploader, new_run_id
 from financial_reviewer.local.telemetry import (
     NoOpReviewTraceSink,
     ReviewTraceSession,
@@ -100,6 +102,8 @@ from financial_reviewer.workflow import DocumentExtractionReviewer
 # internal model/tool bounds remain independently enforced.
 INCOME_REVIEW_GRAPH_RECURSION_LIMIT = 10
 
+_LOGGER = logging.getLogger(__name__)
+
 
 class IncomeReviewFailureCode(str, Enum):
     """Closed orchestration stages that can block multi-agent progression."""
@@ -114,6 +118,7 @@ class IncomeReviewFailureCode(str, Enum):
     FINAL_GATE_FAILED = "final_gate_failed"
     UNSAFE_CONFIGURATION = "unsafe_configuration"
     INTERNAL_FAILURE = "internal_failure"
+    STORAGE_UPLOAD_FAILED = "storage_upload_failed"
 
 
 class IncomeReviewReasonCode(str, Enum):
@@ -205,6 +210,8 @@ class IncomeReviewOutcome(StrictModel):
         StrictInt,
         Field(ge=0, le=MAX_CRITIC_REPAIR_ATTEMPTS),
     ] = 0
+    # Set only when the run is uploaded to S3; names its keys in both buckets.
+    run_id: StrictStr | None = Field(default=None, pattern=r"^run_[0-9a-f]{32}$")
 
     @model_validator(mode="after")
     def validate_terminal_contract(self) -> "IncomeReviewOutcome":
@@ -1175,6 +1182,8 @@ class IncomeReviewOrchestrator:
         verification_agent: IncomeVerificationAgent,
         critic_agent: IncomeReviewCriticAgent,
         trace_sink: ReviewTraceSink | None = None,
+        uploader: S3RunUploader | None = None,
+        runs_root: Path | None = None,
     ) -> None:
         """Reject alternate production components at the orchestration boundary."""
 
@@ -1190,6 +1199,14 @@ class IncomeReviewOrchestrator:
             raise TypeError("income review requires the provider Critic adapter")
         if trace_sink is not None and not isinstance(trace_sink, ReviewTraceSink):
             raise TypeError("income review requires the safe trace sink contract")
+        if uploader is not None and type(uploader) is not S3RunUploader:
+            raise TypeError("income review requires the approved run uploader")
+        if (uploader is None) is not (runs_root is None):
+            raise TypeError("a run uploader and a runs directory go together")
+        self._uploader = uploader
+        self._runs_root = runs_root
+        self._verification_agent = verification_agent
+        self._critic_agent = critic_agent
         self._trace_sink = trace_sink or NoOpReviewTraceSink()
         self._workflow = _IncomeReviewGraph(
             extractor,
@@ -1204,6 +1221,7 @@ class IncomeReviewOrchestrator:
         *,
         settings: LocalModelSettings | BedrockSettings | None = None,
         trace_sink: ReviewTraceSink | None = None,
+        uploader: S3RunUploader | None = None,
     ) -> "IncomeReviewOrchestrator":
         """Construct all agents around one approved inference provider.
 
@@ -1224,6 +1242,8 @@ class IncomeReviewOrchestrator:
             verification_agent=verification_agent,
             critic_agent=critic_agent,
             trace_sink=trace_sink,
+            uploader=uploader,
+            runs_root=None if uploader is None else root / "runs",
         )
 
     @property
@@ -1265,11 +1285,18 @@ class IncomeReviewOrchestrator:
             )
             return outcome
         validation_span.finish(TraceSpanOutcome.ACCEPTED)
-        outcome = self._workflow.invoke(
-            validated,
-            trace_session=trace_session,
-            review_trace_span=review_span,
-        )
+        if self._uploader is None:
+            outcome = self._workflow.invoke(
+                validated,
+                trace_session=trace_session,
+                review_trace_span=review_span,
+            )
+        else:
+            outcome = self._review_and_upload(
+                validated,
+                trace_session=trace_session,
+                review_trace_span=review_span,
+            )
         if outcome.failure_code is not None and not trace_session.causes:
             if outcome.failure_code is IncomeReviewFailureCode.IDENTITY_GATE_FAILED:
                 cause = SanitizedTraceCause(
@@ -1286,6 +1313,14 @@ class IncomeReviewOrchestrator:
             causes = (cause,)
         else:
             causes = trace_session.causes
+        if outcome.failure_code is IncomeReviewFailureCode.STORAGE_UPLOAD_FAILED:
+            upload_cause = SanitizedTraceCause(
+                origin_stage=TraceStage.FINANCIAL_REVIEW,
+                kind=TraceCauseKind.TECHNICAL_FAILURE,
+                reason_code=outcome.failure_code.value,
+            )
+            if upload_cause not in causes:
+                causes = (*causes, upload_cause)
         review_span.finish(
             (
                 TraceSpanOutcome.SUCCEEDED
@@ -1295,6 +1330,45 @@ class IncomeReviewOrchestrator:
             causes=causes,
         )
         return outcome
+
+    def _review_and_upload(
+        self,
+        bundle: IncomeReviewBundle,
+        *,
+        trace_session: ReviewTraceSession,
+        review_trace_span: ReviewTraceSpan,
+    ) -> IncomeReviewOutcome:
+        """Process one run in its own directory, then copy it to S3.
+
+        A release requires a successful upload.  An upload failure can only move
+        a result to human review, never the other way.
+        """
+
+        run_id = new_run_id()
+        run_root = self._runs_root / run_id
+        try:
+            self._runs_root.mkdir(mode=0o700, exist_ok=True)
+            workflow = _IncomeReviewGraph(
+                DocumentExtractionReviewer.local(run_root),
+                self._verification_agent,
+                self._critic_agent,
+            )
+        except Exception:
+            return _human_review_outcome(IncomeReviewFailureCode.INTERNAL_FAILURE)
+        outcome = workflow.invoke(
+            bundle,
+            trace_session=trace_session,
+            review_trace_span=review_trace_span,
+        )
+        try:
+            self._uploader.upload(run_id, run_root)
+        except Exception:
+            _LOGGER.warning("storage_upload_failed run_id=%s", run_id)
+            if outcome.status is WorkflowStatus.RELEASED:
+                outcome = _human_review_outcome(
+                    IncomeReviewFailureCode.STORAGE_UPLOAD_FAILED
+                )
+        return outcome.model_copy(update={"run_id": run_id})
 
 
 def _human_review_outcome(
