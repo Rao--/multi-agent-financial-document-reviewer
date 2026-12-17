@@ -1,0 +1,128 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    name: Tests and golden evaluation gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    # Secret-free on purpose: pull requests get no LangSmith key and no AWS access.
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          version: "0.11.24"
+          enable-cache: true
+
+      - name: Install Python
+        run: uv python install 3.11
+
+      - name: Install locked dependencies
+        run: uv sync --frozen
+
+      - name: Run complete test suite
+        run: uv run pytest -q -p no:cacheprovider
+
+      - name: Run sanitized 40-case evaluation
+        run: >-
+          uv run python -m financial_reviewer.evals.run_golden_evaluation
+          > "${{ runner.temp }}/golden-evaluation-result.json"
+
+      - name: Publish evaluation summary
+        if: always()
+        run: |
+          result="${{ runner.temp }}/golden-evaluation-result.json"
+          echo "### Golden evaluation (scripted, 40 cases)" >> "$GITHUB_STEP_SUMMARY"
+          if [ -s "$result" ] && jq -e . "$result" > /dev/null 2>&1; then
+            echo '```json' >> "$GITHUB_STEP_SUMMARY"
+            jq '{status, evaluated_case_count, quality_pass_count, quality_failure_count, false_release_count, total_span_count, metrics}' "$result" >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "The evaluation produced no valid result." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Enforce golden evaluation gate
+        run: >-
+          jq -e '.status == "completed" and .evaluated_case_count == 40
+          and .quality_failure_count == 0 and .false_release_count == 0'
+          "${{ runner.temp }}/golden-evaluation-result.json"
+
+      - name: Upload sanitized evaluation result
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: golden-evaluation-result-${{ github.run_id }}
+          path: ${{ runner.temp }}/golden-evaluation-result.json
+          if-no-files-found: warn
+          retention-days: 14
+
+  terraform:
+    name: Terraform ${{ matrix.stack }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        stack: [app-iam, audit, budgets, compute, logging, monitoring, storage]
+
+    # No AWS access: format and validate only.
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Terraform
+        uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: "1.17.3"
+          terraform_wrapper: false
+
+      - name: Check formatting
+        working-directory: infra/${{ matrix.stack }}
+        run: terraform fmt -check -diff
+
+      - name: Initialise from the committed lock file
+        working-directory: infra/${{ matrix.stack }}
+        run: terraform init -backend=false -input=false -lockfile=readonly
+
+      - name: Validate
+        working-directory: infra/${{ matrix.stack }}
+        run: terraform validate
+
+  image:
+    name: Container image builds and starts
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Build image
+        run: docker build --tag fdr-review:ci .
+
+      - name: Start image without the synthetic declaration
+        # Exit code 2 is the command's own refusal to run without the declaration.
+        # It proves the image starts and imports without AWS access.
+        run: |
+          set +e
+          docker run --rm --network none fdr-review:ci --batch smoke
+          code=$?
+          echo "exit code: $code"
+          test "$code" -eq 2
