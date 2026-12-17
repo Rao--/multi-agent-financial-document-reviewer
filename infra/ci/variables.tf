@@ -8,10 +8,15 @@ variable "region" {
   default = "us-east-1"
 }
 
-variable "github_repository" {
-  description = "owner/name of the repository whose workflows may assume these roles."
+variable "github_subject_prefix" {
+  description = <<-EOT
+    Start of the subject (sub) claim in this repository's GitHub OIDC token. Copy it from
+    the repository's Settings, Actions, OIDC page. Repositories created after July 2026
+    use immutable claims, which carry numeric owner and repository IDs, so a plain
+    repo:owner/name prefix never matches.
+  EOT
   type        = string
-  default     = "Rao--/multi-agent-financial-document-reviewer"
+  default     = "repo:Rao--@7961018/multi-agent-financial-document-reviewer@1352022523"
 }
 
 variable "model_id" {

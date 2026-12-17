@@ -44,7 +44,7 @@ data "aws_iam_policy_document" "deploy_trust" {
     condition {
       test     = "StringEquals"
       variable = "${local.oidc_host}:sub"
-      values   = ["repo:${var.github_repository}:ref:refs/heads/main"]
+      values   = ["${var.github_subject_prefix}:ref:refs/heads/main"]
     }
   }
 }
@@ -68,7 +68,7 @@ data "aws_iam_policy_document" "live_eval_trust" {
     condition {
       test     = "StringEquals"
       variable = "${local.oidc_host}:sub"
-      values   = ["repo:${var.github_repository}:environment:live-eval"]
+      values   = ["${var.github_subject_prefix}:environment:live-eval"]
     }
   }
 }
@@ -82,10 +82,14 @@ data "aws_iam_policy_document" "deploy" {
 
   statement {
     sid = "PushReviewImage"
+    # The image builder reads the manifest while pushing, so the two read actions
+    # are needed; all of it is limited to this one repository.
     actions = [
       "ecr:BatchCheckLayerAvailability",
+      "ecr:BatchGetImage",
       "ecr:CompleteLayerUpload",
       "ecr:DescribeImages",
+      "ecr:GetDownloadUrlForLayer",
       "ecr:InitiateLayerUpload",
       "ecr:PutImage",
       "ecr:UploadLayerPart",
