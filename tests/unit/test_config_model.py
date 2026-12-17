@@ -73,7 +73,6 @@ def test_settings_read_only_financial_reviewer_environment_names() -> None:
             "FINANCIAL_REVIEWER_OLLAMA_ALLOWED_MODELS": (
                 "qwen2.5:3b,qwen3.5:9b"
             ),
-            "FINANCIAL_REVIEWER_ALLOW_CLOUD_FALLBACK": "false",
             "FINANCIAL_REVIEWER_MODEL_SEED": "17",
             "FINANCIAL_REVIEWER_MODEL_NUM_PREDICT": "1024",
             "FINANCIAL_REVIEWER_CONNECT_TIMEOUT_SECONDS": "4",
@@ -91,7 +90,6 @@ def test_settings_read_only_financial_reviewer_environment_names() -> None:
     assert settings.base_url == "http://[::1]:11435"
     assert settings.model == "qwen3.5:9b"
     assert settings.allowed_models == ("qwen2.5:3b", "qwen3.5:9b")
-    assert settings.allow_cloud_fallback is False
     assert settings.seed == 17
     assert settings.num_predict == 1024
     assert settings.connect_timeout_seconds == 4
@@ -100,13 +98,6 @@ def test_settings_read_only_financial_reviewer_environment_names() -> None:
     assert settings.max_schema_bytes == 32_000
     assert settings.max_response_bytes == 500_000
     assert settings.max_output_chars == 250_000
-
-
-def test_environment_cannot_enable_cloud_fallback() -> None:
-    with pytest.raises(ValidationError):
-        LocalModelSettings.from_environment(
-            {"FINANCIAL_REVIEWER_ALLOW_CLOUD_FALLBACK": "true"}
-        )
 
 
 def test_cloud_fallback_and_unallowlisted_models_are_impossible() -> None:

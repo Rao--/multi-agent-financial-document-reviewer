@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import hashlib
 import io
+import json
 import logging
 import socket
 import stat
@@ -500,3 +502,61 @@ def test_trace_details_are_rejected_on_unapproved_stage() -> None:
         )
 
     root.finish(TraceSpanOutcome.SUCCEEDED)
+
+
+def _three_record_log(tmp_path: Path) -> tuple[LocalJsonlAuditStore, Path]:
+    audit_path = tmp_path / "private_audit" / "events.jsonl"
+    audit = LocalJsonlAuditStore(audit_path)
+    for _ in range(3):
+        audit.append(_safe_metadata())
+    return audit, audit_path
+
+
+def test_audit_records_chain_to_the_previous_stored_bytes(tmp_path: Path) -> None:
+    audit, audit_path = _three_record_log(tmp_path)
+    lines = audit_path.read_bytes().split(b"\n")[:-1]
+    records = audit.list_records()
+
+    assert records[0].previous_sha256 is None
+    assert records[1].previous_sha256 == hashlib.sha256(lines[0]).hexdigest()
+    assert records[2].previous_sha256 == hashlib.sha256(lines[1]).hexdigest()
+
+
+@pytest.mark.parametrize("tamper", ["edit", "remove", "reorder"])
+def test_audit_chain_detects_tampering_with_valid_sequences(
+    tmp_path: Path, tamper: str
+) -> None:
+    audit, audit_path = _three_record_log(tmp_path)
+    lines = audit_path.read_bytes().split(b"\n")[:-1]
+    if tamper == "edit":
+        # Schema-valid change that leaves sequence numbers and event IDs intact.
+        record = json.loads(lines[0])
+        record["occurred_at"] = "2000-01-01T00:00:00Z"
+        lines[0] = json.dumps(record, separators=(",", ":")).encode()
+    elif tamper == "remove":
+        second = json.loads(lines[2])
+        second["sequence"] = 2
+        lines = [lines[0], json.dumps(second, separators=(",", ":")).encode()]
+    else:
+        first, second = json.loads(lines[1]), json.loads(lines[2])
+        first["sequence"], second["sequence"] = 3, 2
+        lines = [lines[0]] + [
+            json.dumps(item, separators=(",", ":")).encode() for item in (second, first)
+        ]
+    audit_path.write_bytes(b"\n".join(lines) + b"\n")
+    audit_path.chmod(0o600)
+
+    with pytest.raises(AuditIntegrityError):
+        audit.verify_integrity()
+
+
+def test_audit_store_rejects_an_unchained_version_one_file(tmp_path: Path) -> None:
+    audit_path = tmp_path / "private_audit" / "events.jsonl"
+    LocalJsonlAuditStore(audit_path).append(_safe_metadata())
+    record = json.loads(audit_path.read_text(encoding="utf-8"))
+    record["record_schema_version"] = "1"
+    audit_path.write_text(json.dumps(record) + "\n", encoding="utf-8")
+    audit_path.chmod(0o600)
+
+    with pytest.raises(AuditIntegrityError):
+        LocalJsonlAuditStore(audit_path)

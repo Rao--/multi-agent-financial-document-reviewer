@@ -313,6 +313,9 @@ def test_otlp_detail_projection_is_locked_to_the_shared_safe_schema() -> None:
         "retry_number",
         "input_token_count",
         "output_token_count",
+        "task_name",
+        "model_id",
+        "stop_reason",
     }
 
 

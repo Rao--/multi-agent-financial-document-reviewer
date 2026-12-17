@@ -49,10 +49,11 @@ from financial_reviewer.foundation.schemas import (
 )
 from financial_reviewer.local.model import (
     LocalModelError,
-    OllamaModel,
+    InferenceProvider,
     _capture_local_model_usage,
     _LocalModelUsage,
 )
+from financial_reviewer.local.providers import APPROVED_PROVIDER_TYPES
 from financial_reviewer.local.telemetry import (
     ReviewTraceSpan,
     SanitizedTraceCause,
@@ -78,7 +79,7 @@ AGENT2_GRAPH_RECURSION_LIMIT = 20
 # No business tolerance is invented for the first synthetic increment.
 COMPARISON_POLICY_ID = "synthetic_exact_v1"
 AGENT2_DECISION_PROMPT_VERSION = "agent2-tool-selection-v2"
-_OLLAMA_TASK_NAME = "agent2_income_verification"
+_INCOME_TOOL_TASK_NAME = "agent2_income_verification"
 _CENT = Decimal("0.01")
 _PERCENT = Decimal("0.01")
 
@@ -367,7 +368,7 @@ class VerificationToolDecision(StrictModel):
 
 @runtime_checkable
 class ToolDecisionModel(Protocol):
-    """Injected boundary implemented by local Ollama during integration."""
+    """Injected boundary implemented by an approved inference provider."""
 
     def decide(self, context: VerificationDecisionContext) -> VerificationToolDecision:
         """Return one structured tool call or COMPLETE decision."""
@@ -447,7 +448,7 @@ class _ModelDecisionEnvelope(StrictModel):
     decision: _ModelDecision
 
 
-class OllamaIncomeToolDecisionModel:
+class ProviderToolDecisionModel:
     """Translate safe Agent 2 state into one local Qwen tool decision.
 
     This adapter owns the Agent 2 prompt and response parsing. It cannot execute
@@ -457,11 +458,11 @@ class OllamaIncomeToolDecisionModel:
 
     __slots__ = ("_model",)
 
-    def __init__(self, model: OllamaModel) -> None:
-        """Require the repository's sealed loopback-only Ollama transport."""
+    def __init__(self, model: InferenceProvider) -> None:
+        """Require an approved inference transport from the closed provider set."""
 
-        if type(model) is not OllamaModel:
-            raise TypeError("Agent 2 requires the approved local Ollama model adapter")
+        if type(model) not in APPROVED_PROVIDER_TYPES:
+            raise TypeError("Agent 2 requires an approved inference provider")
         self._model = model
 
     def decide(self, context: VerificationDecisionContext) -> VerificationToolDecision:
@@ -479,7 +480,7 @@ class OllamaIncomeToolDecisionModel:
         prompt = self._build_prompt(safe_context)
         try:
             raw_output = self._model.generate_structured(
-                _OLLAMA_TASK_NAME,
+                _INCOME_TOOL_TASK_NAME,
                 prompt,
                 _ModelDecisionEnvelope.model_json_schema(),
             )
@@ -782,15 +783,15 @@ class IncomeVerificationAgent:
         self._graph = self._build_graph()
 
     @property
-    def uses_approved_local_adapter(self) -> bool:
-        """Report whether production orchestration is bound to local Ollama.
+    def uses_approved_provider(self) -> bool:
+        """Report whether production orchestration is bound to an approved inference provider.
 
         Standalone unit tests may inject a scripted decision model. The public
         multi-agent orchestrator rejects that test seam and accepts only the
-        sealed loopback ``OllamaIncomeToolDecisionModel`` adapter.
+        sealed ``ProviderToolDecisionModel`` adapter.
         """
 
-        return type(self._decision_model) is OllamaIncomeToolDecisionModel
+        return type(self._decision_model) is ProviderToolDecisionModel
 
     @property
     def workflow_node_names(self) -> tuple[str, ...]:
@@ -1091,18 +1092,25 @@ class IncomeVerificationAgent:
         action, tool_name = self._decision_trace_values(candidate)
         input_tokens: int | None = None
         output_tokens: int | None = None
+        model_id: str | None = None
+        stop_reason: str | None = None
         usage = usage_recorder.usage
         if type(usage) is _LocalModelUsage:
             input_tokens = usage.prompt_eval_count
             output_tokens = usage.eval_count
+            model_id = usage.model_id
+            stop_reason = usage.stop_reason
         try:
             return SanitizedTraceDetails(
                 attempt_number=attempt_number,
                 decision_action=action,
                 tool_name=tool_name,
                 retry_number=retry_number,
+                task_name=_INCOME_TOOL_TASK_NAME,
                 input_token_count=input_tokens,
                 output_token_count=output_tokens,
+                model_id=model_id,
+                stop_reason=stop_reason,
             )
         except Exception:
             # A future usage adapter cannot turn a valid model decision into a
@@ -2103,7 +2111,7 @@ __all__ = [
     "MAX_INVALID_DECISIONS",
     "MAX_VERIFICATION_MODEL_DECISIONS",
     "MAX_VERIFICATION_TOOL_CALLS",
-    "OllamaIncomeToolDecisionModel",
+    "ProviderToolDecisionModel",
     "ToolDecisionModel",
     "VerificationDecisionContext",
     "VerificationFailureCode",

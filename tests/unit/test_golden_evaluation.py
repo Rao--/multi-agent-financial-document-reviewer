@@ -445,3 +445,87 @@ def test_evaluator_never_creates_a_network_connection(
     )
 
     assert result.evaluated_before_upload is True
+
+
+def _live_run_of(
+    evaluation_inputs: tuple[Task6GoldenEvaluationInput, ...],
+    case_id: str,
+) -> Task6GoldenEvaluationInput:
+    return next(item for item in evaluation_inputs if item.observed.case_id == case_id)
+
+
+def test_live_pass_rule_matches_scripted_pass_when_recovery_is_reached(
+    evaluation_inputs: tuple[Task6GoldenEvaluationInput, ...],
+) -> None:
+    from financial_reviewer.evals.golden_evaluation import evaluate_task6_golden_case
+
+    assessments = {}
+    for item in evaluation_inputs:
+        result = evaluate_task6_golden_case(
+            example=item.example,
+            observed=item.observed,
+            admission=item.admission,
+        )
+        assessments[item.observed.case_id] = result.recovery_assessment
+        assert result.live_quality_pass is result.quality_pass
+        assert result.decision_check_pass == 1
+    assert {
+        case_id for case_id, value in assessments.items() if value == "matched"
+    } == {"FDR-E2E-KNOWN-002", "FDR-E2E-KNOWN-003", "FDR-E2E-KNOWN-005"}
+
+
+def test_live_run_without_injected_recovery_is_not_exercised_not_failed(
+    evaluation_inputs: tuple[Task6GoldenEvaluationInput, ...],
+) -> None:
+    from financial_reviewer.evals.golden_dataset import Task6NoFailureLineage
+    from financial_reviewer.evals.golden_evaluation import evaluate_task6_golden_case
+
+    item = _live_run_of(evaluation_inputs, "FDR-E2E-KNOWN-002")
+    ideal = item.example.outputs.ideal_counts
+    values = ideal.model_dump(mode="python")
+    values["agent2_invalid_decisions"] = 0
+    values["agent2_model_decisions"] = ideal.agent2_model_decisions - 1
+    live = _replace_observed(
+        item,
+        failure_lineage=Task6NoFailureLineage(),
+        counts=type(ideal).model_validate(values),
+    )
+
+    result = evaluate_task6_golden_case(
+        example=live.example,
+        observed=live.observed,
+        admission=live.admission,
+    )
+
+    assert result.recovery_assessment == "not_exercised"
+    assert result.quality_pass is False
+    assert result.decision_check_pass == 1
+    assert result.live_quality_pass is True
+
+
+def test_live_pass_rule_still_fails_a_wrong_decision_on_a_recovery_label(
+    evaluation_inputs: tuple[Task6GoldenEvaluationInput, ...],
+) -> None:
+    from financial_reviewer.evals.golden_dataset import Task6NoFailureLineage
+    from financial_reviewer.evals.golden_evaluation import evaluate_task6_golden_case
+
+    item = _live_run_of(evaluation_inputs, "FDR-E2E-KNOWN-002")
+    ideal = item.example.outputs.ideal_counts
+    values = ideal.model_dump(mode="python")
+    values["agent2_invalid_decisions"] = 0
+    values["agent2_model_decisions"] = ideal.agent2_model_decisions - 1
+    live = _replace_observed(
+        item,
+        failure_lineage=Task6NoFailureLineage(),
+        counts=type(ideal).model_validate(values),
+        document_types=("pay_stub",),
+    )
+
+    result = evaluate_task6_golden_case(
+        example=live.example,
+        observed=live.observed,
+        admission=live.admission,
+    )
+
+    assert result.decision_check_pass == 0
+    assert result.live_quality_pass is False

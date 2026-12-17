@@ -5,6 +5,7 @@ description = "Local-first multi-agent financial-document reviewer"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
+    "botocore>=1.44.20",
     "httpx>=0.28.1",
     "langchain-core>=1.6.1,<2.0.0",
     "langgraph>=1.2.10,<2.0.0",

@@ -44,10 +44,12 @@ _MAX_LOCAL_MODEL_TOKEN_COUNT = 1_000_000
 
 @dataclass(frozen=True, slots=True)
 class _LocalModelUsage:
-    """Validated Ollama counters safe for operational trace projection."""
+    """Validated usage counters and call metadata safe for trace projection."""
 
     prompt_eval_count: int
     eval_count: int
+    model_id: str | None = None
+    stop_reason: str | None = None
 
     def __post_init__(self) -> None:
         """Reject booleans, coercions, negative values, and unbounded counters."""
@@ -59,6 +61,9 @@ class _LocalModelUsage:
                 or count > _MAX_LOCAL_MODEL_TOKEN_COUNT
             ):
                 raise ValueError("local model usage count is invalid")
+        for label in (self.model_id, self.stop_reason):
+            if label is not None and type(label) is not str:
+                raise ValueError("local model usage label is invalid")
 
 
 @runtime_checkable
@@ -104,16 +109,22 @@ def _record_optional_local_model_usage(envelope: Mapping[str, Any]) -> None:
         or eval_count > _MAX_LOCAL_MODEL_TOKEN_COUNT
     ):
         return
+    _record_local_model_usage(
+        _LocalModelUsage(
+            prompt_eval_count=prompt_eval_count,
+            eval_count=eval_count,
+        )
+    )
+
+
+def _record_local_model_usage(usage: _LocalModelUsage) -> None:
+    """Deliver one validated usage record to the active capture, if any."""
+
     recorder = _LOCAL_MODEL_USAGE_RECORDER.get()
     if recorder is None:
         return
     try:
-        recorder.record_local_model_usage(
-            _LocalModelUsage(
-                prompt_eval_count=prompt_eval_count,
-                eval_count=eval_count,
-            )
-        )
+        recorder.record_local_model_usage(usage)
     except Exception:
         # Usage is optional observability. A malformed receiver must never alter
         # the already-validated local model result or financial-review behavior.
@@ -155,6 +166,19 @@ class LocalModel(Protocol):
         response_schema: dict[str, Any],
     ) -> str:
         """Return one local JSON decision constrained by ``response_schema``."""
+
+
+@runtime_checkable
+class InferenceProvider(Protocol):
+    """Transport for one caller-owned structured request; agents own the prompt."""
+
+    def generate_structured(
+        self,
+        task_name: str,
+        prompt: str,
+        response_schema: dict[str, Any],
+    ) -> str:
+        """Return one JSON decision constrained by ``response_schema``."""
 
 
 class OllamaModel:
@@ -524,9 +548,11 @@ class OllamaModel:
 
 # Concise role-based alias used by workflow composition code.
 OllamaExtractionModel = OllamaModel
+OllamaProvider = OllamaModel
 
 
 __all__ = [
+    "InferenceProvider",
     "LocalModel",
     "LocalModelError",
     "LocalModelInputError",
@@ -534,4 +560,5 @@ __all__ = [
     "LocalModelUnavailableError",
     "OllamaExtractionModel",
     "OllamaModel",
+    "OllamaProvider",
 ]

@@ -449,6 +449,12 @@ def _detail_attributes(
         attributes.append(
             _string_attribute("review.tool.name", details.tool_name)
         )
+    if details.task_name is not None:
+        attributes.append(_string_attribute("review.task.name", details.task_name))
+    if details.model_id is not None:
+        attributes.append(_string_attribute("review.model.id", details.model_id))
+    if details.stop_reason is not None:
+        attributes.append(_string_attribute("review.stop.reason", details.stop_reason))
     if details.retry_number is not None:
         attributes.append(
             _integer_attribute("review.retry.number", details.retry_number)

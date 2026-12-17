@@ -17,9 +17,10 @@ import csv
 import hashlib
 import io
 import json
+import re
 from collections import Counter, defaultdict
 from collections.abc import Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
 from pathlib import Path
 from threading import RLock
@@ -33,7 +34,7 @@ from financial_reviewer.agents.agent2_verification import (
     DecisionAction,
     InvalidToolDecisionError,
     InvalidToolDecisionReason,
-    OllamaIncomeToolDecisionModel,
+    ProviderToolDecisionModel,
     VerificationDecisionContext,
     VerificationStatus,
     VerificationToolDecision,
@@ -45,7 +46,7 @@ from financial_reviewer.agents.agent3_critic import (
     CriticDisposition,
     CriticReasonCode,
     CriticStatus,
-    OllamaCriticDecisionModel,
+    ProviderCriticDecisionModel,
 )
 from financial_reviewer.evals.golden_dataset import (
     DEFAULT_TASK6_REVIEWED_PATH,
@@ -84,6 +85,9 @@ from financial_reviewer.evals.trace_evaluation import (
     assess_task2_trace_admission,
 )
 from financial_reviewer.foundation.config import (
+    BedrockSettings,
+    LocalModelSettings,
+    LocalStorageSettings,
     UnsafeRuntimeConfigurationError,
     ensure_cloud_tracing_disabled,
 )
@@ -178,10 +182,19 @@ _MODEL_PATCH_LOCK: Final = RLock()
 
 
 class Task6GoldenTargetError(RuntimeError):
-    """Fixed-code target failure that never renders local fixture content."""
+    """Fixed-code target failure that never renders local fixture content.
 
-    def __init__(self, code: Task6GoldenTargetFailureCode) -> None:
+    ``detail`` carries only the exception class name of the underlying error,
+    so a failed attempt can be diagnosed without exporting its message or input.
+    """
+
+    def __init__(
+        self,
+        code: Task6GoldenTargetFailureCode,
+        detail: str | None = None,
+    ) -> None:
         self.code = code
+        self.detail = detail
         super().__init__(code)
 
 
@@ -282,11 +295,16 @@ class Task6GoldenCaseAttempt(_ClosedModel):
     case_id: Task6GoldenCaseId
     status: Task6GoldenCaseAttemptStatus
     failure_code: Task6GoldenTargetFailureCode | None = None
+    failure_detail: str | None = Field(
+        default=None, pattern=r"^[A-Za-z_][A-Za-z0-9_]{0,80}$"
+    )
 
     @model_validator(mode="after")
     def require_status_coherence(self) -> "Task6GoldenCaseAttempt":
         if (self.status == "failed") != (self.failure_code is not None):
             raise ValueError("case-attempt status is inconsistent")
+        if self.failure_detail is not None and self.status != "failed":
+            raise ValueError("failure detail is only valid for failed attempts")
         return self
 
 
@@ -630,26 +648,26 @@ class _SequenceController:
 
 
 _ACTIVE_CONTROLLER: ContextVar[
-    tuple[OllamaIncomeToolDecisionModel, OllamaCriticDecisionModel, _SequenceController]
+    tuple[ProviderToolDecisionModel, ProviderCriticDecisionModel, _SequenceController]
     | None
 ] = ContextVar("task6_active_sequence_controller", default=None)
 
 
 @contextmanager
 def _scripted_model_boundaries(
-    agent2_adapter: OllamaIncomeToolDecisionModel,
-    critic_adapter: OllamaCriticDecisionModel,
+    agent2_adapter: ProviderToolDecisionModel,
+    critic_adapter: ProviderCriticDecisionModel,
     driver: _DecisionDriver,
 ) -> Iterator[None]:
     """Route only the two adapters belonging to this exact local case."""
 
     controller = _SequenceController(driver)
     with _MODEL_PATCH_LOCK:
-        original_agent2 = OllamaIncomeToolDecisionModel.decide
-        original_critic = OllamaCriticDecisionModel.decide
+        original_agent2 = ProviderToolDecisionModel.decide
+        original_critic = ProviderCriticDecisionModel.decide
 
         def route_agent2(
-            adapter: OllamaIncomeToolDecisionModel,
+            adapter: ProviderToolDecisionModel,
             context: VerificationDecisionContext,
         ) -> VerificationToolDecision:
             active = _ACTIVE_CONTROLLER.get()
@@ -658,7 +676,7 @@ def _scripted_model_boundaries(
             return original_agent2(adapter, context)
 
         def route_critic(
-            adapter: OllamaCriticDecisionModel,
+            adapter: ProviderCriticDecisionModel,
             context: CriticDecisionContext,
         ) -> CriticDecision:
             active = _ACTIVE_CONTROLLER.get()
@@ -669,8 +687,8 @@ def _scripted_model_boundaries(
         token = _ACTIVE_CONTROLLER.set((agent2_adapter, critic_adapter, controller))
         try:
             with patch.object(
-                OllamaIncomeToolDecisionModel, "decide", route_agent2
-            ), patch.object(OllamaCriticDecisionModel, "decide", route_critic):
+                ProviderToolDecisionModel, "decide", route_agent2
+            ), patch.object(ProviderCriticDecisionModel, "decide", route_critic):
                 yield
         finally:
             _ACTIVE_CONTROLLER.reset(token)
@@ -1003,6 +1021,47 @@ def _failure_lineage(
     return Task6NoFailureLineage()
 
 
+def _observed_verification_reason(outcome: IncomeReviewOutcome) -> str | None:
+    """Reason implied by the verification status the workflow returned.
+
+    The comparison assigns ``consistent`` only with ``exact_match`` and
+    ``inconsistent`` only with ``income_values_inconsistent``
+    (``_compare_income_sources``). ``not_comparable`` can come from three
+    reasons, so it stays unobserved rather than guessed.
+    """
+
+    status = outcome.verification_status
+    if status is None:
+        return None
+    if status.value == "consistent":
+        return "exact_match"
+    if status.value == "inconsistent":
+        return "income_values_inconsistent"
+    return None
+
+
+_FAILURE_DETAIL_PATTERN: Final = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,80}$")
+
+
+def _observation_failure_detail(error: Exception) -> str:
+    """Name the exception class, or the first failing field for validation errors.
+
+    Field paths come from code-defined observation models, never from document
+    text or model output, so they are safe to record.
+    """
+
+    if not isinstance(error, ValidationError):
+        return type(error).__name__
+    errors = error.errors(include_input=False)
+    if not errors or not errors[0]["loc"]:
+        return "ValidationError"
+    path = "_".join(str(part) for part in errors[0]["loc"])
+    candidate = f"ValidationError_{path}"
+    if _FAILURE_DETAIL_PATTERN.fullmatch(candidate):
+        return candidate
+    return "ValidationError"
+
+
 def _observe(
     *,
     case_id: Task6GoldenCaseId,
@@ -1033,7 +1092,7 @@ def _observe(
                 if outcome.verification_status is not None
                 else None
             ),
-            verification_reason_code=None,
+            verification_reason_code=_observed_verification_reason(outcome),
             critic_status=(
                 outcome.critic_status.value if outcome.critic_status is not None else None
             ),
@@ -1068,25 +1127,47 @@ def _observe(
                 admission.reason_code not in {"privacy_violation", "schema_invalid"}
             ),
         )
-    except Exception:
-        raise Task6GoldenTargetError("observation_invalid") from None
+    except Exception as error:
+        raise Task6GoldenTargetError(
+            "observation_invalid",
+            detail=_observation_failure_detail(error),
+        ) from None
 
 
-def _run_case(local_case: _LocalCase, *, runtime_root: Path) -> Task6GoldenCaseRun:
+def _run_case(
+    local_case: _LocalCase,
+    *,
+    runtime_root: Path,
+    live_settings: LocalModelSettings | BedrockSettings | None = None,
+) -> Task6GoldenCaseRun:
+    """Run one case. Scripted by default; with ``live_settings`` the real model decides."""
+
     sink = _TraceSink()
     started = perf_counter_ns()
     try:
-        orchestrator = IncomeReviewOrchestrator.local(runtime_root, trace_sink=sink)
-        agent2_adapter = orchestrator._workflow._verification_agent._decision_model
-        critic_adapter = orchestrator._workflow._critic_agent._decision_model
-        with _scripted_model_boundaries(
-            agent2_adapter,
-            critic_adapter,
-            local_case.driver,
-        ):
+        orchestrator = IncomeReviewOrchestrator.local(
+            runtime_root,
+            settings=live_settings if live_settings is not None else LocalModelSettings(),
+            trace_sink=sink,
+            storage=LocalStorageSettings(),
+        )
+        if live_settings is None:
+            agent2_adapter = orchestrator._workflow._verification_agent._decision_model
+            critic_adapter = orchestrator._workflow._critic_agent._decision_model
+            boundaries: AbstractContextManager[object] = _scripted_model_boundaries(
+                agent2_adapter,
+                critic_adapter,
+                local_case.driver,
+            )
+        else:
+            boundaries = nullcontext()
+        with boundaries:
             outcome = orchestrator.review(local_case.review_input)  # type: ignore[arg-type]
-    except Exception:
-        raise Task6GoldenTargetError("execution_failed") from None
+    except Exception as error:
+        raise Task6GoldenTargetError(
+            "execution_failed",
+            detail=type(error).__name__,
+        ) from None
     latency_ms = (perf_counter_ns() - started) / 1_000_000
     spans = sink.spans
     admission = assess_task2_trace_admission(
@@ -1122,8 +1203,16 @@ def _run_case(local_case: _LocalCase, *, runtime_root: Path) -> Task6GoldenCaseR
     )
 
 
-def run_task6_golden(*, runtime_root: Path) -> Task6GoldenRunResult:
-    """Attempt, execute, and evaluate all 40 approved cases exactly once."""
+def run_task6_golden(
+    *,
+    runtime_root: Path,
+    live_settings: LocalModelSettings | BedrockSettings | None = None,
+) -> Task6GoldenRunResult:
+    """Attempt, execute, and evaluate all 40 approved cases exactly once.
+
+    Without ``live_settings`` the model decisions are scripted (the original
+    deterministic run). With it, the selected transport makes every decision.
+    """
 
     if not isinstance(runtime_root, Path):
         raise Task6GoldenTargetError("execution_failed")
@@ -1153,6 +1242,7 @@ def run_task6_golden(*, runtime_root: Path) -> Task6GoldenRunResult:
             case_run = _run_case(
                 local_case,
                 runtime_root=runtime_root / f"case_{index:02d}",
+                live_settings=live_settings,
             )
         except Task6GoldenTargetError as error:
             attempts.append(
@@ -1160,6 +1250,7 @@ def run_task6_golden(*, runtime_root: Path) -> Task6GoldenRunResult:
                     case_id=local_case.case_id,
                     status="failed",
                     failure_code=error.code,
+                    failure_detail=error.detail,
                 )
             )
             continue

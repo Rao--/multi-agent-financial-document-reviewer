@@ -20,7 +20,7 @@ from financial_reviewer.agents.agent2_verification import (
     DecisionAction,
     InvalidToolDecisionError,
     InvalidToolDecisionReason,
-    OllamaIncomeToolDecisionModel,
+    ProviderToolDecisionModel,
     VerificationDecisionContext,
     VerificationFailureCode,
     VerificationStatus,
@@ -34,7 +34,7 @@ from financial_reviewer.agents.agent3_critic import (
     CriticFailureCode,
     InvalidCriticDecisionError,
     InvalidCriticDecisionReason,
-    OllamaCriticDecisionModel,
+    ProviderCriticDecisionModel,
     CriticReasonCode,
     CriticStatus,
 )
@@ -67,6 +67,7 @@ from financial_reviewer.evals.trace_evaluation import (
     TraceAdmissionRecord,
     assess_task2_trace_admission,
 )
+from financial_reviewer.foundation.config import LocalStorageSettings
 from financial_reviewer.foundation.handoffs import (
     CriticHandoffFailureCode,
     VerificationHandoffFailureCode,
@@ -1477,7 +1478,7 @@ def test_current_agent2_failure_deep_path_is_complete_without_critic(
     contexts: list[VerificationDecisionContext] = []
 
     def decide(
-        _adapter: OllamaIncomeToolDecisionModel,
+        _adapter: ProviderToolDecisionModel,
         context: VerificationDecisionContext,
     ) -> VerificationToolDecision:
         contexts.append(context)
@@ -1494,7 +1495,7 @@ def test_current_agent2_failure_deep_path_is_complete_without_critic(
             )
         return VerificationToolDecision(action=DecisionAction.COMPLETE)
 
-    monkeypatch.setattr(OllamaIncomeToolDecisionModel, "decide", decide)
+    monkeypatch.setattr(ProviderToolDecisionModel, "decide", decide)
     critic_contexts = _install_compatible_critic_decisions(monkeypatch)
     sink = BufferedSanitizedTraceSink()
     orchestrator = runner_module.IncomeReviewOrchestrator.local(
@@ -1530,7 +1531,7 @@ def test_agent2_single_repair_has_one_retry_attempt_and_bounded_55_spans(
     contexts: list[VerificationDecisionContext] = []
 
     def decide(
-        _adapter: OllamaIncomeToolDecisionModel,
+        _adapter: ProviderToolDecisionModel,
         context: VerificationDecisionContext,
     ) -> VerificationToolDecision:
         contexts.append(context)
@@ -1540,7 +1541,7 @@ def test_agent2_single_repair_has_one_retry_attempt_and_bounded_55_spans(
             )
         return _next_happy_decision(context)
 
-    monkeypatch.setattr(OllamaIncomeToolDecisionModel, "decide", decide)
+    monkeypatch.setattr(ProviderToolDecisionModel, "decide", decide)
     _install_compatible_critic_decisions(monkeypatch)
     sink = BufferedSanitizedTraceSink()
     orchestrator = runner_module.IncomeReviewOrchestrator.local(
@@ -1581,7 +1582,7 @@ def test_rejected_tool_recovery_projects_four_tool_runs_and_57_total(
     contexts: list[VerificationDecisionContext] = []
 
     def decide(
-        _adapter: OllamaIncomeToolDecisionModel,
+        _adapter: ProviderToolDecisionModel,
         context: VerificationDecisionContext,
     ) -> VerificationToolDecision:
         contexts.append(context)
@@ -1598,7 +1599,7 @@ def test_rejected_tool_recovery_projects_four_tool_runs_and_57_total(
             )
         return _next_happy_decision(context)
 
-    monkeypatch.setattr(OllamaIncomeToolDecisionModel, "decide", decide)
+    monkeypatch.setattr(ProviderToolDecisionModel, "decide", decide)
     _install_compatible_critic_decisions(monkeypatch)
     sink = BufferedSanitizedTraceSink()
     orchestrator = runner_module.IncomeReviewOrchestrator.local(
@@ -1637,7 +1638,7 @@ def test_critic_repair_adds_only_the_bounded_second_llm_run(
     contexts: list[CriticDecisionContext] = []
 
     def decide(
-        _adapter: OllamaCriticDecisionModel,
+        _adapter: ProviderCriticDecisionModel,
         context: CriticDecisionContext,
     ) -> CriticDecision:
         contexts.append(context)
@@ -1650,7 +1651,7 @@ def test_critic_repair_adds_only_the_bounded_second_llm_run(
             reason_code=CriticReasonCode.EVIDENCE_CONSISTENT,
         )
 
-    monkeypatch.setattr(OllamaCriticDecisionModel, "decide", decide)
+    monkeypatch.setattr(ProviderCriticDecisionModel, "decide", decide)
     sink = BufferedSanitizedTraceSink()
     orchestrator = runner_module.IncomeReviewOrchestrator.local(
         tmp_path / "deep_critic_repair",
@@ -1893,8 +1894,10 @@ def _install_runner_review(
         *,
         settings: object,
         trace_sink: BufferedSanitizedTraceSink,
+        storage: object,
     ) -> FakeOrchestrator:
         assert root.name.startswith("financial-reviewer-task2-")
+        assert storage == LocalStorageSettings()
         return FakeOrchestrator(trace_sink)
 
     monkeypatch.setattr(

@@ -14,12 +14,12 @@ from pydantic import ValidationError
 import financial_reviewer.evals.pilot_target as pilot_target
 from financial_reviewer.agents.agent2_verification import (
     DecisionAction,
-    OllamaIncomeToolDecisionModel,
+    ProviderToolDecisionModel,
     VerificationDecisionContext,
     VerificationToolDecision,
     VerificationToolName,
 )
-from financial_reviewer.agents.agent3_critic import OllamaCriticDecisionModel
+from financial_reviewer.agents.agent3_critic import ProviderCriticDecisionModel
 
 from financial_reviewer.evals.pilot_dataset import (
     DEFAULT_TASK4_CANDIDATE_PATH,
@@ -309,7 +309,7 @@ def test_bounded_invalid_tool_retry_is_complete_but_not_ideal(
     decision_count = 0
 
     def wrong_reference_once(
-        adapter: OllamaIncomeToolDecisionModel,
+        adapter: ProviderToolDecisionModel,
         context: VerificationDecisionContext,
     ) -> VerificationToolDecision:
         nonlocal decision_count
@@ -441,7 +441,7 @@ def test_recovered_premature_completion_is_complete_and_observed_as_forbidden(
     decision_count = 0
 
     def complete_once(
-        adapter: OllamaIncomeToolDecisionModel,
+        adapter: ProviderToolDecisionModel,
         context: VerificationDecisionContext,
     ) -> VerificationToolDecision:
         nonlocal decision_count
@@ -530,7 +530,7 @@ def test_overlapping_critic_repair_is_not_complete(
     decision_count = 0
 
     def contradictory_once(
-        adapter: OllamaCriticDecisionModel,
+        adapter: ProviderCriticDecisionModel,
         context: object,
     ) -> object:
         nonlocal decision_count
@@ -675,25 +675,25 @@ def test_model_virtualization_delegates_outside_selected_context(
     delegated_critic: list[object] = []
 
     def original_agent2(
-        _adapter: OllamaIncomeToolDecisionModel,
+        _adapter: ProviderToolDecisionModel,
         context: object,
     ) -> object:
         delegated_agent2.append(context)
         return "agent2-delegated"
 
     def original_critic(
-        _adapter: OllamaCriticDecisionModel,
+        _adapter: ProviderCriticDecisionModel,
         context: object,
     ) -> object:
         delegated_critic.append(context)
         return "critic-delegated"
 
-    monkeypatch.setattr(OllamaIncomeToolDecisionModel, "decide", original_agent2)
-    monkeypatch.setattr(OllamaCriticDecisionModel, "decide", original_critic)
-    selected_agent2 = OllamaIncomeToolDecisionModel(OllamaModel())
-    selected_critic = OllamaCriticDecisionModel(OllamaModel())
-    other_agent2 = OllamaIncomeToolDecisionModel(OllamaModel())
-    other_critic = OllamaCriticDecisionModel(OllamaModel())
+    monkeypatch.setattr(ProviderToolDecisionModel, "decide", original_agent2)
+    monkeypatch.setattr(ProviderCriticDecisionModel, "decide", original_critic)
+    selected_agent2 = ProviderToolDecisionModel(OllamaModel())
+    selected_critic = ProviderCriticDecisionModel(OllamaModel())
+    other_agent2 = ProviderToolDecisionModel(OllamaModel())
+    other_critic = ProviderCriticDecisionModel(OllamaModel())
 
     with pilot_target._scripted_model_boundaries(
         selected_agent2,

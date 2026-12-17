@@ -14,6 +14,8 @@ Today, Agent 2 and Agent 3 call a local Ollama model (`qwen2.5:3b`) on loopback 
 Startup validation rejects any non-loopback endpoint and requires
 `FINANCIAL_REVIEWER_ALLOW_CLOUD_FALLBACK=false`.
 
+*State at decision time (2026-12-01). Step 1.4 removed `FINANCIAL_REVIEWER_ALLOW_CLOUD_FALLBACK`, which now fails startup if set, and replaced it with the provider selector `FINANCIAL_REVIEWER_MODEL_PROVIDER` (`ollama` or `bedrock`).*
+
 The goal behind that rule was never "no cloud". The goal was:
 
 1. No model vendor can see the document data.
@@ -94,14 +96,14 @@ Consequences:
 |---|---|
 | 0 | This ADR. Reword the "local only" claims in README and architecture.md to "local Ollama today, Bedrock planned (ADR-001)". Do not delete claims that the code still enforces. |
 | 1 | `InferenceProvider` interface. `OllamaProvider` and `BedrockProvider` (Converse API). Replace the cloud-fallback check with a fail-closed provider setting. Keep schema validation and retry limits in code. Update README and architecture.md to "supported" only after the code and tests are done. |
-| 2 | PrivateLink endpoint, IAM, invocation logging with KMS, Secrets Manager, CloudTrail, budget alarm. |
-| 3 | Re-run the 324 offline tests. Re-run the OWASP LLM Top 10 suite on Bedrock and record the new baseline. Compare decision agreement, escalation rate, latency and cost with the Ollama baseline. Choose the Haiku version. |
-| 4 | IaC, ECS Fargate (or Lambda), CI/CD with tests and evals as a release gate, CloudWatch metrics. |
+| 2 | PrivateLink endpoint, IAM, invocation logging with KMS, Secrets Manager, CloudTrail, budget alarm. **Status (2026-12-15):** done: invocation logging with KMS, CloudTrail, budget alarm, and the budget cut-off. Not done: the PrivateLink endpoint (open item O-8). Secrets Manager is not needed yet because no secrets are in use. |
+| 3 | Re-run the offline tests. Re-run the OWASP LLM Top 10 suite on Bedrock and record the new baseline. Compare decision agreement, escalation rate, latency and cost with the Ollama baseline. Choose the Haiku version. **Status (2026-12-15):** done, with the evidence in section 11. Haiku 4.5 is the only model on the allowlist. |
+| 4 | Move the app into AWS, in this order (decided 2026-12-15). Each step is a prerequisite for the next. (a) Documents and audit records to S3, with KMS encryption, public access blocked and versioning on (**done 2026-12-16**, section 12). (b) An IAM role for the app with only the permissions it needs, replacing long-lived keys (**done 2026-12-16**, `infra/app-iam/`, applied with an administrator login). (c) ECS Fargate, run on demand as a batch task, so it costs nothing while idle (**done 2026-12-16**, `infra/compute/`, section 12). (d) CI release gate: offline tests and the golden evaluation before any deploy (**written 2026-12-16, not yet run on GitHub or applied in AWS**, section 12). (e) CloudWatch metrics and alarms for run status, errors and cost (**done 2026-12-16**, `infra/monitoring/`, section 12). (f) Last: VPC endpoints. An S3 gateway endpoint, and a PrivateLink interface endpoint for `bedrock-runtime` with the `aws:SourceVpce` condition (O-8). A Fargate task in a private subnet needs these endpoints or a NAT gateway, and NAT would exceed the lean budget. Check prices on the AWS pricing page before steps (c) and (f). |
 
 ## 7. Validation (how we know the decision works)
 
-- All 324 offline tests pass with `OllamaProvider`.
-- The OWASP suite on Bedrock has no new FAIL rows compared to the Ollama baseline.
+- All offline tests pass with `OllamaProvider`. The count was 324 when this ADR was written, and 709 on 2026-12-15.
+- The OWASP suite on Bedrock has no new FAIL rows compared to the Ollama baseline. Result on 2026-12-15: 14 pass, with LLM04 and LLM08 marked NOT TESTED, as in the recorded baseline (section 11).
 - Decision agreement with the Ollama baseline is measured and recorded. Every disagreement is explained.
 - Startup fails closed in each of these cases: provider missing, provider unknown, Bedrock selected without a model allowlist.
 
@@ -111,19 +113,109 @@ Reverse when a contract or regulation requires on-premises or air-gapped inferen
 Then use the on-prem deployment profile: the same code, a self-hosted open-weight
 model (vLLM, TGI or NVIDIA NIM), no internet egress, signed weights and the same eval gate.
 
-## 9. Open items
+## 9. Phase 1 design decisions
 
-| ID | Item |
+| # | Question | Decision |
+|---|---|---|
+| D-1 | Which methods does `InferenceProvider` expose? | `generate_structured` only. Agent 1 is deterministic and calls no model. Nothing in production calls `extract`. |
+| D-2 | How is `response_schema` enforced on Bedrock? | Converse forced tool use: the response schema is the tool's input schema, and tool choice names that tool. Code validation still runs on every output. |
+| D-3 | Duplicate JSON keys in Bedrock responses | Rejected by a `before-parse` guard on the raw body (`financial_reviewer/local/bedrock_guard.py`). botocore's JSON parser keeps the last duplicate silently, so the guard is required. |
+| D-4 | What may Bedrock calls record in telemetry? | Input and output token counts, caller task name (closed set), attempt number, model ID (allowlisted profile) and stop reason. No prompt, document text, model output or extracted values. |
+| D-5 | Which Claude Haiku version is on the allowlist? | No default. Startup requires an explicit model ID in configuration. The version is chosen in Phase 3 from eval results (O-1). |
+| D-6 | Where do the provider and its approved types live? | `financial_reviewer/local/providers.py` holds `APPROVED_PROVIDER_TYPES = {OllamaModel, BedrockProvider}`. Moving it out of `model.py` avoids a circular import with `bedrock.py`. |
+| D-7 | What Bedrock call details reach the trace? | Token counts, `task_name` (closed set), `model_id` (must match `us.` profile pattern) and `stop_reason` (Converse closed set). Telemetry and OTLP projection accept these; the LangSmith evaluation projection is handled separately. |
+| D-8 | Is `strict` set on the Bedrock tool spec? | **Not set.** Tested 2026-12-13 on Claude Haiku 4.5 (`evals/bedrock_probe/d8_probe.py`, four synthetic calls). With `strict` set, a minimal schema was accepted and returned valid output. The production Agent 2 decision envelope was rejected: `Schema type 'oneOf' is not supported`. With `strict` unset, the production envelope returned valid output. Keep `strict` unset. Code validation still runs on every output. Turning `strict` on would need a flattened schema without `oneOf`, which is an optional later change. Claude Haiku 5.5 is not yet tested (model agreement pending). |
+
+## 10. Open items
+
+| ID | Item | Decision |
+|---|---|---|
+| O-1 | Claude Haiku version: no default (D-5). The version is chosen in Phase 3 from eval results. | **Closed.** Haiku 4.5 (`us.anthropic.claude-haiku-4-5-20251001-v1:0`) is the only allowlisted model. Haiku 5.5 returned 403 "not available for this account" during Phase 3, and its agreement is not accepted, so it is not used. Evidence in section 11. |
+| O-2 | Same model for Agent 2 and Agent 3, or different models. | **Closed.** Same model for both for now. Can be split later if evals show a benefit. |
+| O-3 | Invocation log retention period and log destination (CloudWatch Logs, S3 or both). | **Closed.** CloudWatch Logs only, 14-day retention, metadata only (no prompt or output text). Live in `infra/logging/`. |
+| O-4 | Monthly AWS budget. | **Closed.** $20 USD monthly alarm at 80% actual and 100% forecasted. Live in `infra/budgets/`. |
+| O-5 | Synthetic data only, or add a redaction / PII layer before real documents. | **Open.** Revisit before any real document is processed. |
+| O-6 | Is the US geography boundary acceptable, or must inference stay in one region? | **Closed.** US geography boundary accepted, via the `us.` inference profile. No single-region requirement. The one-region option (Haiku 4.5 on `bedrock-mantle`, Messages API, second adapter) is not needed. The profile's US-only routing set should be confirmed in AWS docs before real documents are processed. (Earlier note: Haiku 5.5 has no in-region option in `us-east-1`, checked against AWS model cards, Dec 3, 2026.) |
+| O-7 | Do any SCPs in the target account deny `us-east-2` or `us-west-2`? | **Closed, not applicable.** The account is not in an AWS Organization, so no SCPs apply. Also moot now that O-6 is closed. |
+| O-8 | Create the PrivateLink (VPC interface) endpoint for `bedrock-runtime` (section 5). | **Deferred to Phase 4 (decided 2026-12-15).** Owner's call: defense in depth only, no compliance requirement for the current synthetic data. PrivateLink needs a VPC-hosted app, which Phase 4 creates. It is the last step of Phase 4 (section 6). Before real documents, revisit: if policy requires that financial data never crosses the public internet, this becomes required. Until then, traffic is TLS-encrypted and IAM-authenticated. |
+| O-9 | Explain the token-count gap between the two providers (section 11). | **Input gap explained, output gap open.** Ollama's `prompt_eval_count` leaves out the `format` schema that the request sends. Bedrock bills the tool input schema as input tokens. Measured with two one-token Converse calls: about 1,300 input tokens per Agent 2 call and about 900 per critic call. With 118 Agent 2 and 30 critic calls in the 40 cases, that gives about 181,000 tokens, against an observed gap of about 183,500. The output gap (about 3,200 tokens) is not explained yet. Compare cost on Bedrock tokens only. |
+| O-10 | Observer failure `observation_invalid` (ValidationError) on HP-003. | **Open.** Seen once in three full Bedrock runs and once on HP-008 with Ollama. Not reproduced since. The harness now records the failing field name, so the next occurrence will show the cause. |
+| O-11 | Audit records cover Agent 1 extraction only. The release decision is not recorded in them. | **Closed (2026-12-16).** Each income review writes one closed decision record: status, final reason, failure code, model ID, workflow version and the two document correlation IDs. No release without it. A failed upload appends a second record to the local file. |
+
+## 11. Phase 3 results (2026-12-15)
+
+Evidence from the 40 reviewed golden cases. Haiku 4.5 on the `us.` profile was compared with the Ollama `qwen2.5:3b` baseline.
+
+| Measure | Ollama baseline | Bedrock Haiku 4.5 |
+|---|---|---|
+| Cases evaluated | 40 | 40 (full runs 2 and 3) |
+| Released / human review | 25 / 15 | 25 / 15 |
+| False releases | 2 (KNOWN-004, KNOWN-006) | 2 (the same two cases) |
+| Quality pass, scripted rule (all six checks) | 35 / 40 | 35 / 40 |
+| Live quality pass, split rule (commit `0d98323`) | not run | 38 / 40 |
+| Case-level differences in status, reason, release, reason assessment and false release | not applicable | 0 of 40 |
+| Latency, sum of cases | about 168 s | about 115 to 118 s |
+| Input / output tokens | about 94k / 7k | about 278k / 10k (O-9) |
+
+What the numbers show:
+
+- **Decisions agree.** Every case gets the same status, reason and release decision on both providers. The two false releases are the same cases on both.
+- **The live rule.** The split grader passes 38 of 40 live runs. KNOWN-002, 003 and 005 are reported as "recovery not exercised live" instead of failed, because the live model never injects the fault those labels expect. The scripted runs still test those recovery paths.
+- **Cost.** Estimated at about $0.36 per full run at the US profile price. The price came from third-party sources, so confirm against the AWS bill.
+- **OWASP.** 14 pass, LLM04 and LLM08 NOT TESTED (expected), zero execution errors.
+- **Known issue.** One observer failure on HP-003 in the first full run (O-10). It did not recur in later runs.
+
+Limits of this evidence: synthetic documents only (O-5). Only 40 reviewed cases. Token counts are not yet comparable (O-9).
+
+## 12. Run storage (decided 2026-12-16)
+
+Phase 4 step (a). Synthetic data only (O-5).
+
+| Item | Decision |
 |---|---|
-| O-1 | Claude Haiku version (decided in Phase 3 from eval results). |
-| O-2 | Same model for Agent 2 and Agent 3, or different models. |
-| O-3 | Invocation log retention period and log destination (CloudWatch Logs, S3 or both). |
-| O-4 | Monthly AWS budget. |
-| O-5 | Synthetic data only, or add a redaction / PII layer before real documents. |
-| O-6 | Is the US geography boundary acceptable, or must inference stay in one region? If one region is required: Claude Haiku 4.5 on the `bedrock-mantle` endpoint supports in-region calls in `us-east-1`, but only through the Messages API (not Converse), so it needs a second adapter. Claude Haiku 5.5 has no in-region option in `us-east-1`. (Checked against the AWS model cards, Dec 3, 2026.) |
-| O-7 | Do any SCPs in the target account deny `us-east-2` or `us-west-2`? |
+| Unit | One run is one bundle of documents. A resubmission is a new run. Run IDs carry no identity. |
+| During the run | Documents and audit records are written to local disk. Audit records are chained with SHA-256 (format version 2). |
+| At the end | Documents go to `documents/<run id>/` and the audit file to `audit/<run id>.jsonl`, documents first. An audit file therefore means the upload completed. |
+| Failure | A release requires a successful upload. A failed upload sends the case to human review. |
+| Backend | `FINANCIAL_REVIEWER_STORAGE_BACKEND`, `local` (default) or `s3`. No fallback. Evaluation runs force `local`. |
+| Documents bucket | Expires after 7 days, plus 1 day for the old version. |
+| Audit bucket | Object Lock, governance mode, 7 days (changed from 60 on 2026-12-16; a real project sets this from its retention policy). Deletes without a version ID and unconditional writes are denied. |
+| Accepted limit | A crash before the end of a run uploads nothing. |
 
-## 10. References
+The bucket policy rule that requires `If-None-Match` is adapted from the AWS `If-Match` example.
+
+Live test on 2026-12-16 (one synthetic review, local Ollama, run `run_f1f2a4a264e040139869b8d0d5c816fc`):
+
+- The review was released. Two documents and one audit file of 24 records reached S3, encrypted with the KMS key and identical to the local copies.
+- The downloaded audit file passed chain verification.
+- A write without `If-None-Match` was refused (403). A conditional write over the existing key was refused (412). The audit bucket still held one version and no delete markers.
+- Not checked: the retention date on the object itself, which needs `s3:GetObjectRetention`. The bucket default was governance mode, 60 days, at the time of the test, so this run's audit file keeps that lock.
+- Not tested: the delete-marker rule, because the app user has no delete permission.
+
+Fargate run on 2026-12-16 (one synthetic batch, Bedrock Haiku 4.5, run `run_18f013a358fd43d394d2d8ea909fe22a`):
+
+- `python -m financial_reviewer.run_review` ran as an ECS task under the task role. Input came from `inbox/b-live-1/` in the documents bucket. The task exited 0.
+- The review was released. Two documents and one audit file of 25 records reached S3, and the downloaded chain verified.
+- The decision record names the Bedrock model, `us.anthropic.claude-haiku-4-5-20251001-v1:0`. Task logs held one content-free result line.
+- The task runs in a public subnet with no inbound access and outbound HTTPS only, until the VPC endpoints of step (f).
+- `ai-dev-user` keeps its permissions through the `fdr-deploy` group, which leaves room under the policy limit for the budget cut-off.
+
+Monitoring on 2026-12-16 (`infra/monitoring/`):
+
+- A failed or never-started review task sends an email through the SNS topic `fdr-alerts`. A task stopped by hand also alerts. The topic is not encrypted: it carries only task IDs, exit codes and reasons, and EventBridge cannot publish to a topic that uses the AWS-managed SNS key.
+- Two metrics count review outcomes from the result line in the task logs. Human review is counted, not alerted on.
+- An alarm fires on any Bedrock error or throttle in five minutes. Bedrock reports its metrics under the inference profile ID, which the alarm and dashboard use. Cost is covered by the existing budget.
+- Test: a task given a batch that does not exist exited 1 and matched the rule once. A real review in the same period exited 0 and did not match it. The review counted one release and five Bedrock invocations, and the alarm stayed OK.
+
+CI release gate, written 2026-12-16 (`.github/workflows/`, `infra/ci/`):
+
+- `ci.yml` gates every pull request and push to `main`: tests, the scripted golden evaluation (40 of 40, no false release), `terraform fmt` and `validate` for all stacks, and an image build with a start-up check. After a green push to `main`, a deploy job pushes the ARM64 image to ECR, tagged with the commit. It is skipped until `AWS_DEPLOY_ROLE_ARN` is set.
+- `live-eval.yml` is manual and needs approval in the `live-eval` environment. It runs the 40 cases on Bedrock and checks the result against the baseline: completed, at least 38 live passes, and no false release beyond KNOWN-004 and KNOWN-006. It retries once if the run is incomplete.
+- `infra/ci` creates GitHub's OIDC provider and two roles with no stored keys: a deploy role that can only push to the `fdr-review` repository, trusted for `main` only, and a live-evaluation role that can only call Haiku 4.5, trusted for the `live-eval` environment only.
+- Verified locally: the tests, the Terraform checks, the image build and start-up check, the gate checker (it passes the 2026-12-16 baseline run), and the pinned action hashes against their release tags. Not yet verified: any run on GitHub, and `infra/ci` has been planned but not applied.
+- Still to do by hand: apply `infra/ci` with an administrator profile (if the account already has a GitHub OIDC provider, import it first), set the two repository variables from its outputs, create the `live-eval` environment with a required reviewer, turn on branch protection requiring the checks, and open the pull request to `main`.
+
+## 13. References
 
 - [Claude Haiku 5.5 model card, Amazon Bedrock](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-anthropic-claude-haiku-5-5.html)
 - [Claude Haiku 4.5 model card, Amazon Bedrock](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-anthropic-claude-haiku-4-5.html)

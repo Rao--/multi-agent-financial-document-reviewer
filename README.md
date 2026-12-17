@@ -86,7 +86,7 @@ flowchart LR
 ```
 
 Agents produce bounded findings; the deterministic final gate is the only
-component allowed to release a result. Sensitive evidence remains in local,
+component allowed to release a result. Sensitive evidence stays in private,
 run-scoped artifacts rather than callback-visible LangGraph state.
 
 ## Compiled LangGraph views
@@ -116,8 +116,9 @@ separate internal LangGraph.
 ## Security boundary
 
 - Only explicitly marked synthetic UTF-8 `.txt` documents are accepted.
-- Document bytes remain in a permission-restricted local store.
-- Agent 1's pay-stub, W-2, and bank-statement paths make no model call. The multi-agent income-review path uses only the guarded loopback Ollama adapter for Agents 2 and 3, with no cloud fallback. ADR-001 plans a Bedrock provider behind the same guards. No silent fallback between providers.
+- Document bytes are written to a permission-restricted local store. `FINANCIAL_REVIEWER_STORAGE_BACKEND` is `local` by default. With `s3` (and `FINANCIAL_REVIEWER_DOCUMENTS_BUCKET` and `FINANCIAL_REVIEWER_AUDIT_BUCKET`), each income review is one run: its documents and audit file are uploaded to S3 when it ends, and a release requires that upload to succeed. There is no fallback from `s3` to `local`. Evaluation runs always stay local.
+- Local audit records form a SHA-256 chain, so an edited, removed, or reordered record fails verification. They cover Agent 1 extraction and one decision record per income review (status, reason, model and opaque IDs). A result is not released if that record cannot be written.
+- Agent 1's pay-stub, W-2, and bank-statement paths make no model call. The multi-agent income-review path sends Agents 2 and 3 to one provider chosen at startup: loopback Ollama, or Amazon Bedrock. Bedrock has been run live on the synthetic golden set (ADR-001). No silent fallback between providers.
 - Raw document text, model output, extracted values, and local correlation/document IDs never enter callback-visible LangGraph state.
 - Logs and local JSONL audit records accept only closed, typed operational metadata.
 - One random review trace links preflight, intake, storage, Agent 1 graph nodes,
@@ -174,6 +175,28 @@ passes all six deterministic evaluators. See the [Week 4 evaluation report](docs
 for the exact metrics, evidence links, privacy contract, and manual promotion
 criteria.
 
+## Continuous integration
+
+`.github/workflows/ci.yml` runs on every pull request and every push to `main`, with no secrets and no AWS access:
+
+- the full test suite and the scripted 40-case evaluation, which must complete with every case passing and no false release;
+- `terraform fmt` and `validate` for every stack in `infra/`;
+- a container build, plus a start-up check that the image refuses to run without `--declared-synthetic`.
+
+After a merge to `main` with every check green, a deploy job pushes the ARM64 review image to ECR, tagged with the commit. It signs in to AWS through GitHub's OIDC with the short-lived role from `infra/ci`, and stays skipped until the repository variable `AWS_DEPLOY_ROLE_ARN` is set. It does not change the task definition: to run a new image, set `image_tag` in `infra/compute` and apply.
+
+`.github/workflows/live-eval.yml` is manual. After approval in the `live-eval` environment it runs the 40 golden cases on Bedrock (about $0.36) and fails unless the run completed, at least 38 cases pass the live rule, and the only false releases are the two known ones (`financial_reviewer/evals/check_live_gate.py`).
+
+## Batch run from S3
+
+With `s3` storage and a provider selected, one command reviews the two synthetic files under `inbox/<batch>/` in the documents bucket, prints the content-free result and exits:
+
+```sh
+python -m financial_reviewer.run_review --batch <name> --declared-synthetic
+```
+
+Exit code 0 means the review completed and was stored (released or human review), 1 means the batch was not acceptable, 2 means bad arguments or configuration, and 3 means the run could not be stored.
+
 ## Local run
 
 Ollama does not need to be running for the current extraction workflow because all three approved templates are deterministic. Local-model settings are still validated at startup so a future selective model route cannot quietly introduce a cloud endpoint or fallback.
@@ -201,7 +224,7 @@ outcome = reviewer.review(
 print(outcome.status, outcome.failure_code)
 ```
 
-Accepted local-model configuration is deliberately narrow: `FINANCIAL_REVIEWER_OLLAMA_BASE_URL`, `FINANCIAL_REVIEWER_OLLAMA_MODEL`, `FINANCIAL_REVIEWER_OLLAMA_ALLOWED_MODELS`, deterministic generation/resource limits, and `FINANCIAL_REVIEWER_ALLOW_CLOUD_FALLBACK=false`. `.env` files are not loaded by the production reviewer; explicit evaluation commands use a restricted parser for the two approved LangSmith credential fields.
+Accepted inference configuration is deliberately narrow. `FINANCIAL_REVIEWER_MODEL_PROVIDER` must be `ollama` or `bedrock`. For `ollama`: `FINANCIAL_REVIEWER_OLLAMA_BASE_URL`, `FINANCIAL_REVIEWER_OLLAMA_MODEL`, and `FINANCIAL_REVIEWER_OLLAMA_ALLOWED_MODELS`. For `bedrock`: `FINANCIAL_REVIEWER_BEDROCK_MODEL_ID` (a `us.` inference profile), `FINANCIAL_REVIEWER_BEDROCK_ALLOWED_MODEL_IDS`, and optionally `FINANCIAL_REVIEWER_BEDROCK_MAX_OUTPUT_TOKENS`; the region is fixed at `us-east-1`. Settings for the other provider are rejected. `FINANCIAL_REVIEWER_ALLOW_CLOUD_FALLBACK` was removed, so setting it at all fails startup. Deterministic generation/resource limits also apply. `.env` files are not loaded by the production reviewer; explicit evaluation commands use a restricted parser for the two approved LangSmith credential fields.
 
 The graph nodes are `classify → deterministic_extract → schema_validate → evidence_guard → finalize`. There is no loop, retry edge, tool call, or LLM node in this slice. The longest successful path executes five application nodes; LangGraph also has a separate recursion safety limit of eight supersteps.
 

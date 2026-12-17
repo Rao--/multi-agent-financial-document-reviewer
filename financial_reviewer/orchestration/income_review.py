@@ -21,6 +21,7 @@ What it deliberately does not own:
 
 from __future__ import annotations
 
+import logging
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -30,7 +31,7 @@ from typing import Annotated, Literal, Mapping, TypedDict
 from uuid import uuid4
 
 from langgraph.graph import END, START, StateGraph
-from pydantic import ConfigDict, Field, StrictBool, StrictInt, model_validator
+from pydantic import ConfigDict, Field, StrictBool, StrictInt, StrictStr, model_validator
 
 from financial_reviewer.agents.agent2_verification import (
     MAX_INVALID_DECISIONS,
@@ -38,7 +39,7 @@ from financial_reviewer.agents.agent2_verification import (
     IncomeVerificationAgent,
     IncomeVerificationRequest,
     IncomeVerificationResult,
-    OllamaIncomeToolDecisionModel,
+    ProviderToolDecisionModel,
     VerificationFailureCode,
     VerificationStatus,
 )
@@ -52,12 +53,17 @@ from financial_reviewer.agents.agent3_critic import (
     CriticReviewRequest,
     CriticStatus,
     IncomeReviewCriticAgent,
-    OllamaCriticDecisionModel,
+    ProviderCriticDecisionModel,
 )
 from financial_reviewer.foundation.config import (
+    BedrockSettings,
     LocalModelSettings,
+    LocalStorageSettings,
+    S3StorageSettings,
     UnsafeRuntimeConfigurationError,
     ensure_cloud_tracing_disabled,
+    load_inference_settings,
+    load_storage_settings,
 )
 from financial_reviewer.foundation.handoffs import (
     CrossDocumentIdentityGate,
@@ -79,7 +85,16 @@ from financial_reviewer.foundation.schemas import (
     ValidatedExtraction,
     WorkflowStatus,
 )
-from financial_reviewer.local.model import OllamaModel
+from financial_reviewer.local.observability import (
+    SafeEventMetadata,
+    new_correlation_id,
+)
+from financial_reviewer.local.providers import build_inference_provider
+from financial_reviewer.local.run_upload import (
+    S3RunUploader,
+    build_s3_client,
+    new_run_id,
+)
 from financial_reviewer.local.telemetry import (
     NoOpReviewTraceSink,
     ReviewTraceSession,
@@ -97,6 +112,9 @@ from financial_reviewer.workflow import DocumentExtractionReviewer
 # ceiling protects orchestration from an accidental future cycle; both agents'
 # internal model/tool bounds remain independently enforced.
 INCOME_REVIEW_GRAPH_RECURSION_LIMIT = 10
+INCOME_REVIEW_WORKFLOW_VERSION = "financial-income-review-s3.3"
+
+_LOGGER = logging.getLogger(__name__)
 
 
 class IncomeReviewFailureCode(str, Enum):
@@ -112,6 +130,8 @@ class IncomeReviewFailureCode(str, Enum):
     FINAL_GATE_FAILED = "final_gate_failed"
     UNSAFE_CONFIGURATION = "unsafe_configuration"
     INTERNAL_FAILURE = "internal_failure"
+    STORAGE_UPLOAD_FAILED = "storage_upload_failed"
+    AUDIT_WRITE_FAILED = "audit_write_failed"
 
 
 class IncomeReviewReasonCode(str, Enum):
@@ -203,6 +223,8 @@ class IncomeReviewOutcome(StrictModel):
         StrictInt,
         Field(ge=0, le=MAX_CRITIC_REPAIR_ATTEMPTS),
     ] = 0
+    # Set only when the run is uploaded to S3; names its keys in both buckets.
+    run_id: StrictStr | None = Field(default=None, pattern=r"^run_[0-9a-f]{32}$")
 
     @model_validator(mode="after")
     def validate_terminal_contract(self) -> "IncomeReviewOutcome":
@@ -400,6 +422,7 @@ class _IncomeReviewArtifacts:
     verification_result: IncomeVerificationResult | None = field(default=None, repr=False)
     critic_request: CriticReviewRequest | None = field(default=None, repr=False)
     critic_result: CriticResult | None = field(default=None, repr=False)
+    document_correlation_ids: tuple[str, ...] = field(default=(), repr=False)
 
 
 class _IncomeReviewGraph:
@@ -437,8 +460,13 @@ class _IncomeReviewGraph:
         *,
         trace_session: ReviewTraceSession,
         review_trace_span: ReviewTraceSpan,
+        document_correlation_ids: list[str] | None = None,
     ) -> IncomeReviewOutcome:
-        """Run one bundle and delete every private artifact on all exit paths."""
+        """Run one bundle and delete every private artifact on all exit paths.
+
+        ``document_correlation_ids`` receives the opaque per-document IDs; they
+        never enter graph state.
+        """
 
         run_token = f"run_{uuid4().hex}"
         artifact = _IncomeReviewArtifacts(
@@ -464,6 +492,8 @@ class _IncomeReviewGraph:
         except Exception:
             return _human_review_outcome(IncomeReviewFailureCode.INTERNAL_FAILURE)
         finally:
+            if document_correlation_ids is not None:
+                document_correlation_ids.extend(artifact.document_correlation_ids)
             with self._artifact_lock:
                 self._artifacts.pop(run_token, None)
 
@@ -696,6 +726,9 @@ class _IncomeReviewGraph:
                 "upstream_failure_codes": (FailureCode.INTERNAL_FAILURE,),
             }
 
+        artifact.document_correlation_ids = tuple(
+            outcome.correlation_id for outcome in outcomes
+        )
         document_types = tuple(outcome.document_type for outcome in outcomes)
         upstream_failures = tuple(
             outcome.failure_code
@@ -1173,6 +1206,9 @@ class IncomeReviewOrchestrator:
         verification_agent: IncomeVerificationAgent,
         critic_agent: IncomeReviewCriticAgent,
         trace_sink: ReviewTraceSink | None = None,
+        uploader: S3RunUploader | None = None,
+        runs_root: Path | None = None,
+        model_version: str | None = None,
     ) -> None:
         """Reject alternate production components at the orchestration boundary."""
 
@@ -1180,14 +1216,24 @@ class IncomeReviewOrchestrator:
             raise TypeError("income review requires the approved Extractor Agent facade")
         if type(verification_agent) is not IncomeVerificationAgent:
             raise TypeError("income review requires the approved Verification Agent")
-        if not verification_agent.uses_approved_local_adapter:
-            raise TypeError("income review requires the local Ollama decision adapter")
+        if not verification_agent.uses_approved_provider:
+            raise TypeError("income review requires the provider decision adapter")
         if type(critic_agent) is not IncomeReviewCriticAgent:
             raise TypeError("income review requires the approved Critic Agent")
-        if not critic_agent.uses_approved_local_adapter:
-            raise TypeError("income review requires the local Ollama Critic adapter")
+        if not critic_agent.uses_approved_provider:
+            raise TypeError("income review requires the provider Critic adapter")
         if trace_sink is not None and not isinstance(trace_sink, ReviewTraceSink):
             raise TypeError("income review requires the safe trace sink contract")
+        if uploader is not None and type(uploader) is not S3RunUploader:
+            raise TypeError("income review requires the approved run uploader")
+        if (uploader is None) is not (runs_root is None):
+            raise TypeError("a run uploader and a runs directory go together")
+        self._uploader = uploader
+        self._runs_root = runs_root
+        self._extractor = extractor
+        self._model_version = model_version
+        self._verification_agent = verification_agent
+        self._critic_agent = critic_agent
         self._trace_sink = trace_sink or NoOpReviewTraceSink()
         self._workflow = _IncomeReviewGraph(
             extractor,
@@ -1200,27 +1246,52 @@ class IncomeReviewOrchestrator:
         cls,
         root: Path,
         *,
-        settings: LocalModelSettings | None = None,
+        settings: LocalModelSettings | BedrockSettings | None = None,
         trace_sink: ReviewTraceSink | None = None,
+        storage: LocalStorageSettings | S3StorageSettings | None = None,
+        uploader: S3RunUploader | None = None,
     ) -> "IncomeReviewOrchestrator":
-        """Construct all agents around one sealed loopback-only Ollama adapter."""
+        """Construct all agents around one approved inference provider.
 
-        safe_settings = settings or LocalModelSettings()
-        model = OllamaModel(safe_settings)
-        extractor = DocumentExtractionReviewer.local(
-            root,
-            settings=safe_settings,
-            model=model,
-        )
+        Without explicit settings the provider comes from the environment via
+        ``load_inference_settings``, which fails closed when none is selected.
+        The extractor is deterministic and receives no provider.
+
+        ``storage`` selects where finished runs go; without it the environment
+        decides through ``load_storage_settings`` and defaults to local.  An
+        explicit ``uploader`` replaces that choice.
+        """
+
+        if storage is not None and uploader is not None:
+            raise TypeError("give storage settings or an uploader, not both")
+
+        selected = settings if settings is not None else load_inference_settings()
+        if uploader is None:
+            chosen = storage if storage is not None else load_storage_settings()
+            if type(chosen) is S3StorageSettings:
+                uploader = S3RunUploader(
+                    documents_bucket=chosen.documents_bucket,
+                    audit_bucket=chosen.audit_bucket,
+                    client=build_s3_client(),
+                )
+        provider = build_inference_provider(selected)
+        extractor = DocumentExtractionReviewer.local(root)
         verification_agent = IncomeVerificationAgent(
-            OllamaIncomeToolDecisionModel(model)
+            ProviderToolDecisionModel(provider)
         )
-        critic_agent = IncomeReviewCriticAgent(OllamaCriticDecisionModel(model))
+        critic_agent = IncomeReviewCriticAgent(ProviderCriticDecisionModel(provider))
         return cls(
             extractor=extractor,
             verification_agent=verification_agent,
             critic_agent=critic_agent,
             trace_sink=trace_sink,
+            uploader=uploader,
+            runs_root=None if uploader is None else root / "runs",
+            model_version=(
+                selected.model_id
+                if type(selected) is BedrockSettings
+                else selected.model
+            ),
         )
 
     @property
@@ -1262,11 +1333,23 @@ class IncomeReviewOrchestrator:
             )
             return outcome
         validation_span.finish(TraceSpanOutcome.ACCEPTED)
-        outcome = self._workflow.invoke(
-            validated,
-            trace_session=trace_session,
-            review_trace_span=review_span,
-        )
+        if self._uploader is None:
+            correlation_ids: list[str] = []
+            outcome = self._workflow.invoke(
+                validated,
+                trace_session=trace_session,
+                review_trace_span=review_span,
+                document_correlation_ids=correlation_ids,
+            )
+            outcome = self._record_decision(
+                self._extractor, outcome, correlation_ids, run_id=None
+            )
+        else:
+            outcome = self._review_and_upload(
+                validated,
+                trace_session=trace_session,
+                review_trace_span=review_span,
+            )
         if outcome.failure_code is not None and not trace_session.causes:
             if outcome.failure_code is IncomeReviewFailureCode.IDENTITY_GATE_FAILED:
                 cause = SanitizedTraceCause(
@@ -1283,6 +1366,17 @@ class IncomeReviewOrchestrator:
             causes = (cause,)
         else:
             causes = trace_session.causes
+        if outcome.failure_code in {
+            IncomeReviewFailureCode.STORAGE_UPLOAD_FAILED,
+            IncomeReviewFailureCode.AUDIT_WRITE_FAILED,
+        }:
+            upload_cause = SanitizedTraceCause(
+                origin_stage=TraceStage.FINANCIAL_REVIEW,
+                kind=TraceCauseKind.TECHNICAL_FAILURE,
+                reason_code=outcome.failure_code.value,
+            )
+            if upload_cause not in causes:
+                causes = (*causes, upload_cause)
         review_span.finish(
             (
                 TraceSpanOutcome.SUCCEEDED
@@ -1292,6 +1386,108 @@ class IncomeReviewOrchestrator:
             causes=causes,
         )
         return outcome
+
+    def _review_and_upload(
+        self,
+        bundle: IncomeReviewBundle,
+        *,
+        trace_session: ReviewTraceSession,
+        review_trace_span: ReviewTraceSpan,
+    ) -> IncomeReviewOutcome:
+        """Process one run in its own directory, then copy it to S3.
+
+        A release requires a successful upload.  An upload failure can only move
+        a result to human review, never the other way.
+        """
+
+        run_id = new_run_id()
+        run_root = self._runs_root / run_id
+        try:
+            self._runs_root.mkdir(mode=0o700, exist_ok=True)
+            extractor = DocumentExtractionReviewer.local(run_root)
+            workflow = _IncomeReviewGraph(
+                extractor,
+                self._verification_agent,
+                self._critic_agent,
+            )
+        except Exception:
+            return _human_review_outcome(IncomeReviewFailureCode.INTERNAL_FAILURE)
+        correlation_ids: list[str] = []
+        outcome = workflow.invoke(
+            bundle,
+            trace_session=trace_session,
+            review_trace_span=review_trace_span,
+            document_correlation_ids=correlation_ids,
+        )
+        outcome = self._record_decision(
+            extractor, outcome, correlation_ids, run_id=run_id
+        )
+        try:
+            self._uploader.upload(run_id, run_root)
+        except Exception:
+            _LOGGER.warning("storage_upload_failed run_id=%s", run_id)
+            if outcome.status is WorkflowStatus.RELEASED:
+                # The local file already says released, so record the change.
+                outcome = _human_review_outcome(
+                    IncomeReviewFailureCode.STORAGE_UPLOAD_FAILED
+                )
+                self._append_decision(extractor, outcome, correlation_ids, run_id)
+        return outcome.model_copy(update={"run_id": run_id})
+
+    def _record_decision(
+        self,
+        extractor: DocumentExtractionReviewer,
+        outcome: IncomeReviewOutcome,
+        correlation_ids: list[str],
+        *,
+        run_id: str | None,
+    ) -> IncomeReviewOutcome:
+        """Write the decision record; no result is released without one."""
+
+        if self._append_decision(extractor, outcome, correlation_ids, run_id):
+            return outcome
+        if outcome.status is WorkflowStatus.RELEASED:
+            return _human_review_outcome(IncomeReviewFailureCode.AUDIT_WRITE_FAILED)
+        return outcome
+
+    def _append_decision(
+        self,
+        extractor: DocumentExtractionReviewer,
+        outcome: IncomeReviewOutcome,
+        correlation_ids: list[str],
+        run_id: str | None,
+    ) -> bool:
+        """Append one closed record of the decision to the review's audit file."""
+
+        released = outcome.status is WorkflowStatus.RELEASED
+        try:
+            metadata = SafeEventMetadata(
+                correlation_id=new_correlation_id(),
+                component="workflow",
+                action="release_approved" if released else "human_review_required",
+                status="succeeded" if released else "human_review",
+                run_id=run_id,
+                document_correlation_ids=tuple(correlation_ids) or None,
+                final_status="released" if released else "human_review",
+                final_reason_code=(
+                    outcome.final_reason_code.value
+                    if outcome.final_reason_code is not None
+                    else None
+                ),
+                review_failure_code=(
+                    outcome.failure_code.value
+                    if outcome.failure_code is not None
+                    else None
+                ),
+                model_version=self._model_version,
+                workflow_version=INCOME_REVIEW_WORKFLOW_VERSION,
+            )
+            recorded = extractor.record_review_decision(metadata)
+        except Exception:
+            recorded = False
+        if not recorded:
+            _LOGGER.warning("audit_write_failed")
+        return recorded
 
 
 def _human_review_outcome(

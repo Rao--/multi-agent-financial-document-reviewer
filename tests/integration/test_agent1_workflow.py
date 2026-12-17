@@ -11,7 +11,7 @@ from langchain_core.globals import set_debug
 
 import financial_reviewer.workflow as workflow_module
 from financial_reviewer.agents.agent1_extraction import extract_pay_stub_deterministically
-from financial_reviewer.foundation.config import LocalModelSettings, UnsafeRuntimeConfigurationError
+from financial_reviewer.foundation.config import LocalModelSettings
 from financial_reviewer.foundation.intake import SYNTHETIC_MARKER, DocumentSubmission
 from financial_reviewer.foundation.schemas import (
     DocumentType,
@@ -68,7 +68,6 @@ def _reviewer(
     local_audit = LocalJsonlAuditStore(runtime / "audit" / "events.jsonl")
     script.install(monkeypatch)
     reviewer = DocumentExtractionReviewer(
-        settings=LocalModelSettings(),
         document_store=LocalDocumentStore(runtime / "documents"),
         audit_store=audit_store or local_audit,
         telemetry=telemetry,
@@ -521,7 +520,6 @@ def test_callback_visible_workflow_state_has_no_sensitive_artifact_fields(
 
     runtime = tmp_path / "state_allowlist"
     reviewer = DocumentExtractionReviewer(
-        settings=LocalModelSettings(),
         document_store=LocalDocumentStore(runtime / "documents"),
         audit_store=LocalJsonlAuditStore(runtime / "audit" / "events.jsonl"),
     )
@@ -758,13 +756,11 @@ def test_invoke_audit_error_is_not_misreported_as_unsafe_configuration(
     assert records[-1].metadata.error_code == "AUDIT_WRITE_FAILED"
 
 
-def test_reviewer_rejects_nonstandard_or_mismatched_model_adapter(
+def test_reviewer_rejects_nonstandard_model_adapter_and_settings(
     tmp_path: Path,
 ) -> None:
     settings = LocalModelSettings()
     runtime = tmp_path / "sealed_runtime"
-    store = LocalDocumentStore(runtime / "documents")
-    audit = LocalJsonlAuditStore(runtime / "audit" / "events.jsonl")
     with pytest.raises(TypeError):
         OllamaModel(  # type: ignore[call-arg]
             settings,
@@ -773,40 +769,19 @@ def test_reviewer_rejects_nonstandard_or_mismatched_model_adapter(
             ),
         )
 
-    alternate_settings = LocalModelSettings(
-        model="qwen2.5:7b",
-        allowed_models=("qwen2.5:7b",),
-    )
-    with pytest.raises(UnsafeRuntimeConfigurationError):
-        DocumentExtractionReviewer(
-            settings=settings,
-            document_store=store,
-            audit_store=audit,
-            model=OllamaModel(alternate_settings),
+    # The deterministic extractor has no model or settings slot at all.
+    with pytest.raises(TypeError, match="model"):
+        DocumentExtractionReviewer(  # type: ignore[call-arg]
+            document_store=LocalDocumentStore(runtime / "documents"),
+            audit_store=LocalJsonlAuditStore(runtime / "audit" / "events.jsonl"),
+            model=OllamaModel(settings),
         )
-
-
-def test_post_construction_model_mutation_fails_before_egress(
-    tmp_path: Path,
-    synthetic_submission: DocumentSubmission,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    script = ScriptedOllama([])
-    reviewer, _ = _reviewer(tmp_path, script, monkeypatch)
-    alternate = LocalModelSettings(
-        model="qwen2.5:7b",
-        allowed_models=("qwen2.5:7b",),
-    )
-    with pytest.raises(AttributeError):
-        reviewer._model._settings = alternate  # type: ignore[misc]  # noqa: SLF001
-
-    # Simulate memory corruption or a hostile trusted caller bypassing the seal;
-    # the workflow's expected-settings attestation must still stop egress.
-    object.__setattr__(reviewer._model, "_settings", alternate)
-    outcome = reviewer.review(synthetic_submission)
-    assert script.calls == []
-    assert outcome.status is WorkflowStatus.HUMAN_REVIEW
-    assert outcome.failure_code is FailureCode.UNSAFE_CONFIGURATION
+    with pytest.raises(TypeError, match="settings"):
+        DocumentExtractionReviewer(  # type: ignore[call-arg]
+            settings=settings,
+            document_store=LocalDocumentStore(runtime / "documents"),
+            audit_store=LocalJsonlAuditStore(runtime / "audit" / "events.jsonl"),
+        )
 
 
 def test_reviewer_rejects_nonlocal_audit_implementation(tmp_path: Path) -> None:
@@ -817,7 +792,6 @@ def test_reviewer_rejects_nonlocal_audit_implementation(tmp_path: Path) -> None:
     runtime = tmp_path / "audit_boundary"
     with pytest.raises(TypeError):
         DocumentExtractionReviewer(
-            settings=LocalModelSettings(),
             document_store=LocalDocumentStore(runtime / "documents"),
             audit_store=NoOpAudit(),  # type: ignore[arg-type]
         )
@@ -828,7 +802,6 @@ def test_reviewer_rejects_nonlocal_audit_implementation(tmp_path: Path) -> None:
 
     with pytest.raises(TypeError):
         DocumentExtractionReviewer(
-            settings=LocalModelSettings(),
             document_store=LocalDocumentStore(runtime / "other_documents"),
             audit_store=LocalJsonlAuditStore(
                 runtime / "other_audit" / "events.jsonl"

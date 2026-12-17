@@ -4,9 +4,11 @@
 
 This project reviews synthetic local financial documents and releases only a
 validated, evidence-grounded review result. It does not approve credit, claims,
-or other financial decisions. Document content and PII remain local today, and model
-inference is restricted to loopback Ollama with no cloud fallback. ADR-001 plans
-Amazon Bedrock. There is no silent fallback.
+or other financial decisions. Model inference goes to one provider chosen at
+startup: loopback Ollama, or Amazon Bedrock (ADR-001). Run storage is `local` by
+default; with the `s3` backend each finished income review is uploaded to AWS in
+`us-east-1`, and a release requires that upload to succeed (ADR-001 section 12).
+There is no silent fallback between providers or storage backends.
 
 ## High-level flow
 
@@ -100,7 +102,7 @@ callbacks, logs, traces, or routing state.
 
 ## Evaluation-only LangSmith boundary
 
-The production reviewer is local-only today and cannot enable LangSmith tracing.
+The production reviewer keeps document content local and cannot enable LangSmith tracing.
 The separate `financial_reviewer/evals/` package runs a hash-attested 40-case
 synthetic dataset through the real workflow, applies deterministic outcome,
 route, trajectory, resource, trace-completeness and trace-privacy evaluators,

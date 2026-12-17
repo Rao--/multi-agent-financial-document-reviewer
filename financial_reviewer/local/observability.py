@@ -15,10 +15,15 @@ What it excludes:
     values, prompts, outputs, filenames, exception messages, and business
     identifiers have no representation here.  The store is local-only and
     fails closed if its sequence, schema, or hash chain has been altered.
+
+    Each record carries the SHA-256 of the previous record's stored bytes, so an
+    edited, removed, inserted, or reordered record breaks the chain.  Records cut
+    from the end of the file cannot be detected by the chain alone.
 """
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import re
@@ -146,6 +151,29 @@ Action = Literal[
     "telemetry_disabled",
     "trace_admission_assessed",
     "report_generated",
+]
+# Mirrors IncomeReviewReasonCode and IncomeReviewFailureCode; a test keeps them equal.
+DecisionReasonCode = Literal[
+    "consistent_income_grounded",
+    "identity_mismatch",
+    "income_inconsistent",
+    "income_not_comparable",
+    "insufficient_evidence",
+    "processing_failure",
+]
+ReviewFailureCode = Literal[
+    "invalid_bundle",
+    "extraction_failed",
+    "identity_gate_failed",
+    "handoff_failed",
+    "verification_failed",
+    "critic_handoff_failed",
+    "critic_failed",
+    "final_gate_failed",
+    "unsafe_configuration",
+    "internal_failure",
+    "storage_upload_failed",
+    "audit_write_failed",
 ]
 EventStatus = Literal[
     "started",
@@ -390,6 +418,14 @@ class SafeEventMetadata(_StrictModel):
     model_version: SafeVersion | None = None
     extraction_schema_version: SafeVersion | None = None
     workflow_version: SafeVersion | None = None
+    # Income-review decision records only.
+    run_id: Annotated[str, Field(pattern=r"^run_[0-9a-f]{32}$")] | None = None
+    document_correlation_ids: (
+        Annotated[tuple[CorrelationId, ...], Field(max_length=2)] | None
+    ) = None
+    final_status: Literal["released", "human_review"] | None = None
+    final_reason_code: DecisionReasonCode | None = None
+    review_failure_code: ReviewFailureCode | None = None
 
     @model_validator(mode="after")
     def require_sanitized_failure_code(self) -> SafeEventMetadata:
@@ -417,11 +453,12 @@ class SafeLogEvent(_StrictModel):
 
 
 class AuditRecord(_StrictModel):
-    """A validated append-only local audit record."""
+    """A validated append-only local audit record, chained to its predecessor."""
 
-    record_schema_version: Literal["1"] = "1"
+    record_schema_version: Literal["2"] = "2"
     event_id: EventId
     sequence: PositiveSequence
+    previous_sha256: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")] | None = None
     occurred_at: datetime
     metadata: SafeEventMetadata
 
@@ -431,6 +468,14 @@ class AuditRecord(_StrictModel):
         """Require a timezone-aware audit time and normalize it to UTC."""
 
         return _as_utc(value)
+
+    @model_validator(mode="after")
+    def require_chain_link(self) -> "AuditRecord":
+        """Only the first record of a chain has no predecessor."""
+
+        if (self.sequence == 1) is not (self.previous_sha256 is None):
+            raise ValueError("audit chain link does not match the sequence")
+        return self
 
 
 class SanitizedError(_StrictModel):
@@ -716,7 +761,7 @@ class LocalJsonlAuditStore:
             fd = self._open_file(os.O_RDWR | os.O_APPEND)
             try:
                 self._acquire_file_lock(fd, exclusive=True)
-                records = self._records_from_fd(fd)
+                records, head_sha256 = self._chain_from_fd(fd)
                 if os.fstat(fd).st_size != os.lseek(fd, 0, os.SEEK_CUR):
                     raise AuditIntegrityError("audit file changed during validation")
                 if any(record.event_id == event.event_id for record in records):
@@ -724,6 +769,7 @@ class LocalJsonlAuditStore:
                 record = AuditRecord(
                     event_id=event.event_id,
                     sequence=len(records) + 1,
+                    previous_sha256=head_sha256,
                     occurred_at=event.occurred_at,
                     metadata=event.metadata,
                 )
@@ -911,7 +957,12 @@ class LocalJsonlAuditStore:
                 os.close(fd)
 
     def _records_from_fd(self, fd: int) -> tuple[AuditRecord, ...]:
-        """Parse a bounded file and verify every record, event ID, and sequence."""
+        """Parse a bounded file and return its verified records."""
+
+        return self._chain_from_fd(fd)[0]
+
+    def _chain_from_fd(self, fd: int) -> tuple[tuple[AuditRecord, ...], str | None]:
+        """Read a bounded file and verify it as one complete chain."""
 
         try:
             file_size = os.fstat(fd).st_size
@@ -931,16 +982,28 @@ class LocalJsonlAuditStore:
         except OSError:
             raise AuditIntegrityError("audit file could not be validated") from None
 
-        payload = b"".join(chunks)
+        return self.verify_chain(b"".join(chunks))
+
+    @classmethod
+    def verify_chain(cls, payload: bytes) -> tuple[tuple[AuditRecord, ...], str | None]:
+        """Verify audit file bytes and return the records and the last record's hash.
+
+        Every record must parse, carry the next sequence number and a unique event
+        ID, and name the SHA-256 of the previous record's stored bytes.
+        """
+
         if not payload:
-            return ()
+            return (), None
+        if len(payload) > cls._MAX_AUDIT_BYTES:
+            raise AuditIntegrityError("audit file exceeds the safe size limit")
         if not payload.endswith(b"\n"):
             raise AuditIntegrityError("audit file contains an incomplete record")
 
         records: list[AuditRecord] = []
         event_ids: set[str] = set()
+        head_sha256: str | None = None
         for expected_sequence, line in enumerate(payload.split(b"\n")[:-1], start=1):
-            if not line or len(line) + 1 > self._MAX_RECORD_BYTES:
+            if not line or len(line) + 1 > cls._MAX_RECORD_BYTES:
                 raise AuditIntegrityError("audit record framing is invalid")
             try:
                 record = AuditRecord.model_validate_json(line)
@@ -948,11 +1011,14 @@ class LocalJsonlAuditStore:
                 raise AuditIntegrityError("audit record validation failed") from None
             if record.sequence != expected_sequence:
                 raise AuditIntegrityError("audit sequence validation failed")
+            if record.previous_sha256 != head_sha256:
+                raise AuditIntegrityError("audit chain validation failed")
             if record.event_id in event_ids:
                 raise AuditIntegrityError("duplicate audit event identifier")
             event_ids.add(record.event_id)
             records.append(record)
-        return tuple(records)
+            head_sha256 = hashlib.sha256(line).hexdigest()
+        return tuple(records), head_sha256
 
     @staticmethod
     def _append_all(fd: int, payload: bytes) -> None:

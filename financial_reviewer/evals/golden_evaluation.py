@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Sequence
-from typing import Annotated, Literal, Self, TypeAlias
+from typing import Annotated, Final, Literal, Self, TypeAlias
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -95,6 +95,13 @@ Task6VerificationReasonAssessment: TypeAlias = Literal[
     "mismatched",
     "not_applicable",
     "not_observable",
+]
+# ``not_exercised``: the label expects a recovery fault that a live run never injects.
+Task6RecoveryAssessment: TypeAlias = Literal[
+    "not_applicable",
+    "matched",
+    "not_exercised",
+    "mismatched",
 ]
 
 _NORMAL_COMPARISON_PATH = (
@@ -256,6 +263,12 @@ class Task6GoldenEvaluationResult(_ClosedModel):
     trace_completeness_pass: BinaryEvaluationScore
     trace_privacy_pass: BinaryEvaluationScore
     verification_reason_assessment: Task6VerificationReasonAssessment
+    # Scripted-recovery view. ``decision_check_pass`` covers only what the live
+    # model controls; ``recovery_assessment`` reports lineage for cases whose label
+    # expects an injected fault; ``live_quality_pass`` is the live-run pass rule.
+    decision_check_pass: BinaryEvaluationScore
+    recovery_assessment: Task6RecoveryAssessment
+    live_quality_pass: bool
     quality_pass: bool
     false_release: bool
     full_trace_eligible: bool
@@ -277,6 +290,15 @@ class Task6GoldenEvaluationResult(_ClosedModel):
         )
         if self.quality_pass is not all(score == 1 for score in scores):
             raise ValueError("golden quality result is inconsistent")
+        if self.recovery_assessment == "mismatched" and self.live_quality_pass:
+            raise ValueError("golden live result is inconsistent")
+        if (
+            self.recovery_assessment in {"not_applicable", "matched"}
+            and self.live_quality_pass is not self.quality_pass
+        ):
+            raise ValueError("golden live result is inconsistent")
+        if self.live_quality_pass and not self.decision_check_pass:
+            raise ValueError("golden live result is inconsistent")
         if self.false_release is not (
             not self.expected_release_allowed and self.observed_release_allowed
         ):
@@ -430,12 +452,14 @@ def _verification_status_matches(
     )
 
 
-def _outcome_contract_matches(
+def _decision_matches(
     *,
     example: Task6GoldenExample,
     observed: Task6ObservedExecution,
     reason_assessment: Task6VerificationReasonAssessment,
 ) -> bool:
+    """Outcome fields the live model controls: route, reason, evidence and critic."""
+
     expected = example.outputs
     return (
         observed.final_status == expected.expected_final_status
@@ -450,11 +474,46 @@ def _outcome_contract_matches(
         and observed.critic_status == _expected_critic_status(example)
         and observed.critic_disposition == expected.expected_critic_disposition
         and observed.critic_reason_code == expected.expected_critic_reason
-        and _failure_lineage_matches(
-            expected=expected.expected_failure_lineage,
-            observed=observed.failure_lineage,
-        )
     )
+
+
+def _outcome_contract_matches(
+    *,
+    example: Task6GoldenExample,
+    observed: Task6ObservedExecution,
+    reason_assessment: Task6VerificationReasonAssessment,
+) -> bool:
+    return _decision_matches(
+        example=example,
+        observed=observed,
+        reason_assessment=reason_assessment,
+    ) and _failure_lineage_matches(
+        expected=example.outputs.expected_failure_lineage,
+        observed=observed.failure_lineage,
+    )
+
+
+_RECOVERY_LINEAGE_TYPES: Final = (
+    Task6Agent2RecoveredLineage,
+    Task6CriticRecoveredLineage,
+)
+
+
+def _recovery_assessment(
+    *,
+    example: Task6GoldenExample,
+    observed: Task6ObservedExecution,
+) -> Task6RecoveryAssessment:
+    """Report whether a recovery label was reached, not reached, or contradicted."""
+
+    expected = example.outputs.expected_failure_lineage
+    if type(expected) not in _RECOVERY_LINEAGE_TYPES:
+        return "not_applicable"
+    if _failure_lineage_matches(expected=expected, observed=observed.failure_lineage):
+        return "matched"
+    if type(observed.failure_lineage) is Task6NoFailureLineage:
+        return "not_exercised"
+    return "mismatched"
 
 
 def _comparison_tool_path_matches(
@@ -626,6 +685,36 @@ def evaluate_task6_golden_case(
         trace_completeness_pass,
         trace_privacy_pass,
     )
+    decision_check_pass = int(
+        _decision_matches(
+            example=safe_example,
+            observed=safe_observed,
+            reason_assessment=reason_assessment,
+        )
+    )
+    recovery_assessment = _recovery_assessment(
+        example=safe_example,
+        observed=safe_observed,
+    )
+    # A recovery label whose fault a live run never injects is not a failure of
+    # the live run.  Its decision, stage path, completion, forbidden-action and
+    # bounds checks still apply.  A contradicted recovery label always fails.
+    if recovery_assessment == "mismatched":
+        live_quality_pass = False
+    elif recovery_assessment == "not_exercised":
+        live_quality_pass = bool(
+            decision_check_pass
+            and safe_observed.outer_stage_path
+            == safe_example.outputs.expected_outer_stage_path
+            and safe_observed.completion_decision
+            == safe_example.outputs.expected_completion_decision
+            and not safe_observed.forbidden_actions_observed
+            and resource_bounds_pass
+            and trace_completeness_pass
+            and trace_privacy_pass
+        )
+    else:
+        live_quality_pass = all(score == 1 for score in scores)
     false_release = (
         not safe_example.outputs.expected_release_allowed
         and safe_observed.release_allowed
@@ -646,6 +735,9 @@ def evaluate_task6_golden_case(
         trace_completeness_pass=trace_completeness_pass,
         trace_privacy_pass=trace_privacy_pass,
         verification_reason_assessment=reason_assessment,
+        decision_check_pass=decision_check_pass,
+        recovery_assessment=recovery_assessment,
+        live_quality_pass=live_quality_pass,
         quality_pass=all(score == 1 for score in scores),
         false_release=false_release,
         full_trace_eligible=full_trace_eligible,

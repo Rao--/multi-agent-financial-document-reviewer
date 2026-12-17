@@ -37,10 +37,11 @@ from financial_reviewer.agents.agent2_verification import (
 from financial_reviewer.foundation.schemas import DocumentType, StrictModel
 from financial_reviewer.local.model import (
     LocalModelError,
-    OllamaModel,
+    InferenceProvider,
     _capture_local_model_usage,
     _LocalModelUsage,
 )
+from financial_reviewer.local.providers import APPROVED_PROVIDER_TYPES
 from financial_reviewer.local.telemetry import (
     ReviewTraceSpan,
     SanitizedTraceCause,
@@ -302,46 +303,49 @@ class _CriticAttemptUsageRecorder:
             self.usage = usage
 
     def trace_details(self, attempt_number: int) -> SanitizedTraceDetails:
-        """Map Ollama names into the trace schema's generic token counters."""
+        """Map usage and call metadata into the trace schema."""
 
-        input_token_count = (
-            self.usage.prompt_eval_count if self.usage is not None else None
-        )
-        output_token_count = self.usage.eval_count if self.usage is not None else None
+        usage = self.usage
+        call_fields = {
+            "input_token_count": usage.prompt_eval_count if usage is not None else None,
+            "output_token_count": usage.eval_count if usage is not None else None,
+            "model_id": usage.model_id if usage is not None else None,
+            "stop_reason": usage.stop_reason if usage is not None else None,
+        }
         if attempt_number == 1:
             return SanitizedTraceDetails(
                 attempt_number=1,
-                input_token_count=input_token_count,
-                output_token_count=output_token_count,
+                task_name=_INITIAL_TASK_NAME,
+                **call_fields,
             )
         if attempt_number == 2:
             return SanitizedTraceDetails(
                 attempt_number=2,
                 retry_number=1,
-                input_token_count=input_token_count,
-                output_token_count=output_token_count,
+                task_name=_REPAIR_TASK_NAME,
+                **call_fields,
             )
         raise RuntimeError("critic model attempt exceeds the trace contract")
 
 
 @runtime_checkable
 class CriticDecisionModel(Protocol):
-    """Injected decision boundary implemented by local Ollama in production."""
+    """Injected decision boundary implemented by an approved inference provider."""
 
     def decide(self, context: CriticDecisionContext) -> CriticDecision:
         """Return one structured initial or repaired critic recommendation."""
 
 
-class OllamaCriticDecisionModel:
+class ProviderCriticDecisionModel:
     """Translate safe critic context into one local structured decision."""
 
     __slots__ = ("_model",)
 
-    def __init__(self, model: OllamaModel) -> None:
-        """Require the repository's immutable loopback-only Ollama adapter."""
+    def __init__(self, model: InferenceProvider) -> None:
+        """Require an approved inference transport from the closed provider set."""
 
-        if type(model) is not OllamaModel:
-            raise TypeError("Critic Agent requires the approved local Ollama adapter")
+        if type(model) not in APPROVED_PROVIDER_TYPES:
+            raise TypeError("Critic Agent requires an approved inference provider")
         self._model = model
 
     def decide(self, context: CriticDecisionContext) -> CriticDecision:
@@ -486,10 +490,10 @@ class IncomeReviewCriticAgent:
         self._decision_model = decision_model
 
     @property
-    def uses_approved_local_adapter(self) -> bool:
-        """Report whether production is bound to sealed local Ollama."""
+    def uses_approved_provider(self) -> bool:
+        """Report whether production is bound to an approved inference provider."""
 
-        return type(self._decision_model) is OllamaCriticDecisionModel
+        return type(self._decision_model) is ProviderCriticDecisionModel
 
     def critique(self, request: CriticReviewRequest) -> CriticResult:
         """Run without tracing while preserving the established public boundary."""
@@ -704,5 +708,5 @@ __all__ = [
     "IncomeReviewCriticAgent",
     "InvalidCriticDecisionError",
     "InvalidCriticDecisionReason",
-    "OllamaCriticDecisionModel",
+    "ProviderCriticDecisionModel",
 ]

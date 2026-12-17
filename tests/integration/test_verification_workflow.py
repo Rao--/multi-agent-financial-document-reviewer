@@ -5,6 +5,7 @@ from __future__ import annotations
 import socket
 from collections import Counter
 from pathlib import Path
+from typing import get_args
 
 import pytest
 
@@ -16,7 +17,7 @@ from financial_reviewer.agents.agent2_verification import (
     InvalidToolDecisionReason,
     MAX_VERIFICATION_MODEL_DECISIONS,
     MAX_VERIFICATION_TOOL_CALLS,
-    OllamaIncomeToolDecisionModel,
+    ProviderToolDecisionModel,
     VerificationDecisionContext,
     VerificationFailureCode,
     VerificationReason,
@@ -34,7 +35,7 @@ from financial_reviewer.agents.agent3_critic import (
     CriticStatus,
     InvalidCriticDecisionError,
     InvalidCriticDecisionReason,
-    OllamaCriticDecisionModel,
+    ProviderCriticDecisionModel,
 )
 from financial_reviewer.foundation.handoffs import (
     CrossDocumentIdentityGate,
@@ -58,6 +59,14 @@ from financial_reviewer.local.telemetry import (
     TraceSpanOutcome,
     TraceStage,
 )
+from financial_reviewer.local.observability import (
+    DecisionReasonCode,
+    LocalJsonlAuditStore,
+    ReviewFailureCode,
+    SafeEventMetadata,
+)
+from financial_reviewer.local.run_upload import S3RunUploader
+from financial_reviewer.workflow import DocumentExtractionReviewer
 from financial_reviewer.orchestration.income_review import (
     IncomeReviewBundle,
     IncomeReviewFailureCode,
@@ -112,13 +121,13 @@ def _install_happy_decisions(
     contexts: list[VerificationDecisionContext] = []
 
     def decide(
-        _adapter: OllamaIncomeToolDecisionModel,
+        _adapter: ProviderToolDecisionModel,
         context: VerificationDecisionContext,
     ) -> VerificationToolDecision:
         contexts.append(context)
         return _next_happy_decision(context)
 
-    monkeypatch.setattr(OllamaIncomeToolDecisionModel, "decide", decide)
+    monkeypatch.setattr(ProviderToolDecisionModel, "decide", decide)
     return contexts
 
 
@@ -173,7 +182,7 @@ def _install_compatible_critic_decisions(
     contexts: list[CriticDecisionContext] = []
 
     def decide(
-        _adapter: OllamaCriticDecisionModel,
+        _adapter: ProviderCriticDecisionModel,
         context: CriticDecisionContext,
     ) -> CriticDecision:
         contexts.append(context)
@@ -197,7 +206,7 @@ def _install_compatible_critic_decisions(
         }
         return decisions[context.request.verification_status]
 
-    monkeypatch.setattr(OllamaCriticDecisionModel, "decide", decide)
+    monkeypatch.setattr(ProviderCriticDecisionModel, "decide", decide)
     return contexts
 
 
@@ -534,7 +543,7 @@ def test_agent2_invalid_decision_retries_in_subgraph_then_releases(
     contexts: list[VerificationDecisionContext] = []
 
     def decide(
-        _adapter: OllamaIncomeToolDecisionModel,
+        _adapter: ProviderToolDecisionModel,
         context: VerificationDecisionContext,
     ) -> VerificationToolDecision:
         contexts.append(context)
@@ -544,7 +553,7 @@ def test_agent2_invalid_decision_retries_in_subgraph_then_releases(
             )
         return _next_happy_decision(context)
 
-    monkeypatch.setattr(OllamaIncomeToolDecisionModel, "decide", decide)
+    monkeypatch.setattr(ProviderToolDecisionModel, "decide", decide)
     critic_contexts = _install_compatible_critic_decisions(monkeypatch)
     runtime = tmp_path / "agent2_graph_repair"
     orchestrator = IncomeReviewOrchestrator.local(runtime)
@@ -584,7 +593,7 @@ def test_agent2_second_invalid_decision_fails_before_critic(
     model_calls = 0
 
     def reject(
-        _adapter: OllamaIncomeToolDecisionModel,
+        _adapter: ProviderToolDecisionModel,
         _context: VerificationDecisionContext,
     ) -> VerificationToolDecision:
         nonlocal model_calls
@@ -593,7 +602,7 @@ def test_agent2_second_invalid_decision_fails_before_critic(
             InvalidToolDecisionReason.SCHEMA_VIOLATION
         )
 
-    monkeypatch.setattr(OllamaIncomeToolDecisionModel, "decide", reject)
+    monkeypatch.setattr(ProviderToolDecisionModel, "decide", reject)
     critic_contexts = _install_compatible_critic_decisions(monkeypatch)
     orchestrator = IncomeReviewOrchestrator.local(
         tmp_path / "agent2_graph_repair_exhausted"
@@ -625,7 +634,7 @@ def test_agent2_rejected_tool_call_recovers_within_four_call_ceiling(
     contexts: list[VerificationDecisionContext] = []
 
     def decide(
-        _adapter: OllamaIncomeToolDecisionModel,
+        _adapter: ProviderToolDecisionModel,
         context: VerificationDecisionContext,
     ) -> VerificationToolDecision:
         contexts.append(context)
@@ -642,7 +651,7 @@ def test_agent2_rejected_tool_call_recovers_within_four_call_ceiling(
             )
         return _next_happy_decision(context)
 
-    monkeypatch.setattr(OllamaIncomeToolDecisionModel, "decide", decide)
+    monkeypatch.setattr(ProviderToolDecisionModel, "decide", decide)
     critic_contexts = _install_compatible_critic_decisions(monkeypatch)
     orchestrator = IncomeReviewOrchestrator.local(
         tmp_path / "agent2_graph_tool_repair"
@@ -672,7 +681,7 @@ def test_agent2_tool_call_ceiling_fails_before_critic(
     model_calls = 0
 
     def repeat_paystub_normalization(
-        _adapter: OllamaIncomeToolDecisionModel,
+        _adapter: ProviderToolDecisionModel,
         context: VerificationDecisionContext,
     ) -> VerificationToolDecision:
         nonlocal model_calls
@@ -689,7 +698,7 @@ def test_agent2_tool_call_ceiling_fails_before_critic(
         )
 
     monkeypatch.setattr(
-        OllamaIncomeToolDecisionModel,
+        ProviderToolDecisionModel,
         "decide",
         repeat_paystub_normalization,
     )
@@ -799,14 +808,14 @@ def test_agent2_operational_failure_is_preserved_and_fails_closed(
     model_calls = 0
 
     def fail_decision(
-        _adapter: OllamaIncomeToolDecisionModel,
+        _adapter: ProviderToolDecisionModel,
         _context: VerificationDecisionContext,
     ) -> VerificationToolDecision:
         nonlocal model_calls
         model_calls += 1
         raise RuntimeError("sanitized test failure")
 
-    monkeypatch.setattr(OllamaIncomeToolDecisionModel, "decide", fail_decision)
+    monkeypatch.setattr(ProviderToolDecisionModel, "decide", fail_decision)
     critic_contexts = _install_compatible_critic_decisions(monkeypatch)
     trace_sink = _CapturingTraceSink()
     orchestrator = IncomeReviewOrchestrator.local(
@@ -1051,7 +1060,7 @@ def test_invalid_critic_output_gets_one_repair_before_release(
     critic_contexts: list[CriticDecisionContext] = []
 
     def decide(
-        _adapter: OllamaCriticDecisionModel,
+        _adapter: ProviderCriticDecisionModel,
         context: CriticDecisionContext,
     ) -> CriticDecision:
         critic_contexts.append(context)
@@ -1064,7 +1073,7 @@ def test_invalid_critic_output_gets_one_repair_before_release(
             reason_code=CriticReasonCode.EVIDENCE_CONSISTENT,
         )
 
-    monkeypatch.setattr(OllamaCriticDecisionModel, "decide", decide)
+    monkeypatch.setattr(ProviderCriticDecisionModel, "decide", decide)
     orchestrator = IncomeReviewOrchestrator.local(tmp_path / "critic_repair")
 
     outcome = orchestrator.review(_bundle(synthetic_pay_stub_text, synthetic_w2_text))
@@ -1091,7 +1100,7 @@ def test_repeated_critic_contradiction_routes_to_human_review(
     critic_contexts: list[CriticDecisionContext] = []
 
     def contradict(
-        _adapter: OllamaCriticDecisionModel,
+        _adapter: ProviderCriticDecisionModel,
         context: CriticDecisionContext,
     ) -> CriticDecision:
         critic_contexts.append(context)
@@ -1100,7 +1109,7 @@ def test_repeated_critic_contradiction_routes_to_human_review(
             reason_code=CriticReasonCode.INCOME_INCONSISTENT,
         )
 
-    monkeypatch.setattr(OllamaCriticDecisionModel, "decide", contradict)
+    monkeypatch.setattr(ProviderCriticDecisionModel, "decide", contradict)
     orchestrator = IncomeReviewOrchestrator.local(tmp_path / "critic_exhausted")
 
     outcome = orchestrator.review(_bundle(synthetic_pay_stub_text, synthetic_w2_text))
@@ -1129,13 +1138,13 @@ def test_critic_operational_failure_routes_to_human_without_repair(
     private_sentinel = "PRIVATE-CRITIC-TRANSPORT-DETAIL"
 
     def fail_decision(
-        _adapter: OllamaCriticDecisionModel,
+        _adapter: ProviderCriticDecisionModel,
         context: CriticDecisionContext,
     ) -> CriticDecision:
         critic_contexts.append(context)
         raise RuntimeError(private_sentinel)
 
-    monkeypatch.setattr(OllamaCriticDecisionModel, "decide", fail_decision)
+    monkeypatch.setattr(ProviderCriticDecisionModel, "decide", fail_decision)
     runtime = tmp_path / "critic_operational_failure"
     trace_sink = _CapturingTraceSink()
     orchestrator = IncomeReviewOrchestrator.local(
@@ -1352,4 +1361,213 @@ def test_outer_graph_state_contains_only_callback_safe_control_fields() -> None:
         "employer_ein",
         "correlation_id",
         "document_id",
+    }
+
+
+class _RecordingS3Client:
+    """Stand-in for the S3 client: records keys and can refuse every write."""
+
+    def __init__(self, *, refuse: bool = False) -> None:
+        self.refuse = refuse
+        self.keys: list[str] = []
+
+    def put_object(self, **request: object) -> None:
+        if self.refuse:
+            raise OSError("write refused")
+        self.keys.append(str(request["Key"]))
+
+
+def _uploading_orchestrator(
+    root: Path,
+    client: _RecordingS3Client,
+    trace_sink: _CapturingTraceSink | None = None,
+) -> IncomeReviewOrchestrator:
+    return IncomeReviewOrchestrator.local(
+        root,
+        trace_sink=trace_sink,
+        uploader=S3RunUploader(
+            documents_bucket="documents-test",
+            audit_bucket="audit-test",
+            client=client,
+        ),
+    )
+
+
+def test_each_review_is_its_own_uploaded_run(
+    tmp_path: Path,
+    synthetic_pay_stub_text: str,
+    synthetic_w2_text: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two reviews give two run IDs, two folders, and two audit files."""
+
+    _install_happy_decisions(monkeypatch)
+    _install_compatible_critic_decisions(monkeypatch)
+    client = _RecordingS3Client()
+    orchestrator = _uploading_orchestrator(tmp_path / "uploading", client)
+    bundle = _bundle(synthetic_pay_stub_text, synthetic_w2_text)
+
+    first = orchestrator.review(bundle)
+    second = orchestrator.review(bundle)
+
+    assert first.status is second.status is WorkflowStatus.RELEASED
+    assert first.run_id is not None and first.run_id != second.run_id
+    for outcome, keys in ((first, client.keys[:3]), (second, client.keys[3:])):
+        assert [key.startswith(f"documents/{outcome.run_id}/") for key in keys[:2]] == [
+            True,
+            True,
+        ]
+        assert keys[2] == f"audit/{outcome.run_id}.jsonl"
+
+
+def test_a_failed_upload_sends_a_releasable_review_to_human_review(
+    tmp_path: Path,
+    synthetic_pay_stub_text: str,
+    synthetic_w2_text: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_happy_decisions(monkeypatch)
+    _install_compatible_critic_decisions(monkeypatch)
+    sink = _CapturingTraceSink()
+    orchestrator = _uploading_orchestrator(
+        tmp_path / "refused", _RecordingS3Client(refuse=True), sink
+    )
+
+    outcome = orchestrator.review(_bundle(synthetic_pay_stub_text, synthetic_w2_text))
+
+    assert outcome.status is WorkflowStatus.HUMAN_REVIEW
+    assert outcome.release_allowed is False
+    assert outcome.failure_code is IncomeReviewFailureCode.STORAGE_UPLOAD_FAILED
+    assert outcome.run_id is not None
+    root = next(span for span in sink.spans if span.parent_span_id is None)
+    assert "storage_upload_failed" in root.model_dump_json()
+
+
+def test_a_review_without_an_uploader_has_no_run_id(
+    tmp_path: Path,
+    synthetic_pay_stub_text: str,
+    synthetic_w2_text: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_happy_decisions(monkeypatch)
+    _install_compatible_critic_decisions(monkeypatch)
+    orchestrator = IncomeReviewOrchestrator.local(tmp_path / "local_only")
+
+    outcome = orchestrator.review(_bundle(synthetic_pay_stub_text, synthetic_w2_text))
+
+    assert outcome.status is WorkflowStatus.RELEASED
+    assert outcome.run_id is None
+
+
+def _decision_records(audit_path: Path) -> list[SafeEventMetadata]:
+    """Return the review's decision records from a verified audit file."""
+
+    return [
+        record.metadata
+        for record in LocalJsonlAuditStore(audit_path).list_records()
+        if record.metadata.final_status is not None
+    ]
+
+
+def test_released_review_writes_one_decision_record(
+    tmp_path: Path,
+    synthetic_pay_stub_text: str,
+    synthetic_w2_text: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_happy_decisions(monkeypatch)
+    _install_compatible_critic_decisions(monkeypatch)
+    runtime = tmp_path / "recorded"
+    orchestrator = IncomeReviewOrchestrator.local(runtime)
+
+    orchestrator.review(_bundle(synthetic_pay_stub_text, synthetic_w2_text))
+
+    (decision,) = _decision_records(runtime / "audit" / "events.jsonl")
+    assert decision.action == "release_approved"
+    assert decision.final_status == "released"
+    assert decision.final_reason_code == "consistent_income_grounded"
+    assert decision.review_failure_code is None
+    assert decision.run_id is None
+    assert decision.model_version == "qwen2.5:3b"
+    assert len(set(decision.document_correlation_ids)) == 2
+    extraction_ids = {
+        record.metadata.correlation_id
+        for record in LocalJsonlAuditStore(
+            runtime / "audit" / "events.jsonl"
+        ).list_records()
+    }
+    assert set(decision.document_correlation_ids) <= extraction_ids
+
+
+def test_human_review_is_recorded_with_its_reason(
+    tmp_path: Path,
+    synthetic_pay_stub_text: str,
+    synthetic_w2_text: str,
+) -> None:
+    other_person = synthetic_w2_text.replace(
+        "SYNTHETIC PERSON ALPHA", "SYNTHETIC PERSON BETA"
+    )
+    runtime = tmp_path / "mismatch"
+    orchestrator = IncomeReviewOrchestrator.local(runtime)
+
+    outcome = orchestrator.review(_bundle(synthetic_pay_stub_text, other_person))
+
+    (decision,) = _decision_records(runtime / "audit" / "events.jsonl")
+    assert outcome.status is WorkflowStatus.HUMAN_REVIEW
+    assert decision.action == "human_review_required"
+    assert decision.final_reason_code == "identity_mismatch"
+    assert decision.review_failure_code == "identity_gate_failed"
+
+
+def test_no_release_when_the_decision_cannot_be_recorded(
+    tmp_path: Path,
+    synthetic_pay_stub_text: str,
+    synthetic_w2_text: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_happy_decisions(monkeypatch)
+    _install_compatible_critic_decisions(monkeypatch)
+    monkeypatch.setattr(
+        DocumentExtractionReviewer, "record_review_decision", lambda self, _: False
+    )
+    sink = _CapturingTraceSink()
+    orchestrator = IncomeReviewOrchestrator.local(tmp_path / "unrecorded", trace_sink=sink)
+
+    outcome = orchestrator.review(_bundle(synthetic_pay_stub_text, synthetic_w2_text))
+
+    assert outcome.status is WorkflowStatus.HUMAN_REVIEW
+    assert outcome.release_allowed is False
+    assert outcome.failure_code is IncomeReviewFailureCode.AUDIT_WRITE_FAILED
+    root = next(span for span in sink.spans if span.parent_span_id is None)
+    assert "audit_write_failed" in root.model_dump_json()
+
+
+def test_failed_upload_leaves_a_second_record_that_corrects_the_first(
+    tmp_path: Path,
+    synthetic_pay_stub_text: str,
+    synthetic_w2_text: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_happy_decisions(monkeypatch)
+    _install_compatible_critic_decisions(monkeypatch)
+    runtime = tmp_path / "corrected"
+    orchestrator = _uploading_orchestrator(runtime, _RecordingS3Client(refuse=True))
+
+    outcome = orchestrator.review(_bundle(synthetic_pay_stub_text, synthetic_w2_text))
+
+    first, second = _decision_records(
+        runtime / "runs" / outcome.run_id / "audit" / "events.jsonl"
+    )
+    assert first.final_status == "released"
+    assert second.final_status == "human_review"
+    assert second.review_failure_code == "storage_upload_failed"
+    assert first.run_id == second.run_id == outcome.run_id
+
+
+def test_record_vocabularies_match_the_orchestration_enums() -> None:
+    assert set(get_args(DecisionReasonCode)) == {
+        item.value for item in IncomeReviewReasonCode
+    }
+    assert set(get_args(ReviewFailureCode)) == {
+        item.value for item in IncomeReviewFailureCode
     }

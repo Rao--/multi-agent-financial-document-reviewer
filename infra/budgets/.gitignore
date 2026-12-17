@@ -1,0 +1,8 @@
+# Terraform local state and provider cache: never commit.
+.terraform/
+*.tfstate
+*.tfstate.*
+crash.log
+
+# Contains the alert email address; keep out of git.
+terraform.tfvars
