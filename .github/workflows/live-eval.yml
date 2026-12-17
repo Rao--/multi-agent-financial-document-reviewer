@@ -1,0 +1,94 @@
+name: Live model gate
+
+# Manual only. Runs the 40 golden cases on Amazon Bedrock (about $0.36 a run) and
+# fails if quality drops below the recorded baseline. The live-eval environment
+# must require an approval, and only that environment can assume the AWS role.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: live-eval
+  cancel-in-progress: false
+
+jobs:
+  live-evaluation:
+    name: Bedrock golden evaluation
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: live-eval
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      FINANCIAL_REVIEWER_MODEL_PROVIDER: bedrock
+      FINANCIAL_REVIEWER_BEDROCK_MODEL_ID: us.anthropic.claude-haiku-4-5-20251001-v1:0
+      FINANCIAL_REVIEWER_BEDROCK_ALLOWED_MODEL_IDS: us.anthropic.claude-haiku-4-5-20251001-v1:0
+
+    steps:
+      - name: Require the role variable
+        run: |
+          if [ -z "${{ vars.AWS_LIVE_EVAL_ROLE_ARN }}" ]; then
+            echo "::error::Set the repository variable AWS_LIVE_EVAL_ROLE_ARN (from infra/ci)."
+            exit 1
+          fi
+
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          version: "0.11.24"
+          enable-cache: true
+
+      - name: Install Python
+        run: uv python install 3.11
+
+      - name: Install locked dependencies
+        run: uv sync --frozen --no-dev
+
+      - name: Sign in to AWS with a short-lived role
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ vars.AWS_LIVE_EVAL_ROLE_ARN }}
+          aws-region: us-east-1
+
+      - name: Run the 40-case evaluation on Bedrock, once more if it is incomplete
+        run: |
+          result="${{ runner.temp }}/live-golden.json"
+          for attempt in 1 2; do
+            echo "attempt $attempt"
+            uv run python -m financial_reviewer.evals.run_live_golden \
+              --transport bedrock --output "$result" > "${{ runner.temp }}/live-golden.log" 2>&1 || true
+            if jq -e '.run_status == "completed"' "$result" > /dev/null 2>&1; then
+              break
+            fi
+          done
+
+      - name: Publish the result
+        if: always()
+        run: |
+          result="${{ runner.temp }}/live-golden.json"
+          echo "### Live golden evaluation (Bedrock Haiku 4.5)" >> "$GITHUB_STEP_SUMMARY"
+          if [ -s "$result" ] && jq -e . "$result" > /dev/null 2>&1; then
+            echo '```json' >> "$GITHUB_STEP_SUMMARY"
+            jq '{run_status, case_count, totals}' "$result" >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "No valid result was produced." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Enforce the live gate
+        run: uv run python -m financial_reviewer.evals.check_live_gate "${{ runner.temp }}/live-golden.json"
+
+      - name: Upload the result
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: live-golden-result-${{ github.run_id }}
+          path: ${{ runner.temp }}/live-golden.json
+          if-no-files-found: warn
+          retention-days: 30
