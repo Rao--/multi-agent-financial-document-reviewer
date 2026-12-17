@@ -126,3 +126,72 @@ jobs:
           code=$?
           echo "exit code: $code"
           test "$code" -eq 2
+
+  deploy:
+    name: Push review image to ECR
+    needs: [checks, terraform, image]
+    # Only after a merge to main with every check green, and only once the AWS side is
+    # set up (repository variable AWS_DEPLOY_ROLE_ARN, from infra/ci).
+    if: >-
+      github.event_name == 'push' && github.ref == 'refs/heads/main'
+      && vars.AWS_DEPLOY_ROLE_ARN != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Sign in to AWS with a short-lived role
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: us-east-1
+
+      - name: Sign in to the image registry
+        id: registry
+        uses: aws-actions/amazon-ecr-login@4e2d8e39d7a39068ab482ed3757ebcfbe06f5e47 # v2.2.1
+
+      - name: Choose the image tag
+        id: tag
+        run: |
+          tag="${GITHUB_SHA::7}"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          # Tags are immutable, so a re-run of the same commit must not push again.
+          if aws ecr describe-images --repository-name fdr-review --image-ids "imageTag=$tag" > /dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up emulation for the ARM64 build
+        if: steps.tag.outputs.exists == 'false'
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          platforms: arm64
+
+      - name: Set up the image builder
+        if: steps.tag.outputs.exists == 'false'
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build and push the ARM64 image
+        if: steps.tag.outputs.exists == 'false'
+        run: >-
+          docker buildx build --platform linux/arm64 --provenance=false
+          --tag "${{ steps.registry.outputs.registry }}/fdr-review:${{ steps.tag.outputs.tag }}"
+          --push .
+
+      - name: Publish the result
+        run: |
+          {
+            echo "### Review image"
+            echo "Tag: \`${{ steps.tag.outputs.tag }}\` (already existed: ${{ steps.tag.outputs.exists }})"
+            echo
+            echo "To run it, set the tag in \`infra/compute\` and apply:"
+            echo '```'
+            echo "terraform apply -var image_tag=${{ steps.tag.outputs.tag }}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
