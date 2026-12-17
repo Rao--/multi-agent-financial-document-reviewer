@@ -175,6 +175,18 @@ passes all six deterministic evaluators. See the [Week 4 evaluation report](docs
 for the exact metrics, evidence links, privacy contract, and manual promotion
 criteria.
 
+## Continuous integration
+
+`.github/workflows/ci.yml` runs on every pull request and every push to `main`, with no secrets and no AWS access:
+
+- the full test suite and the scripted 40-case evaluation, which must complete with every case passing and no false release;
+- `terraform fmt` and `validate` for every stack in `infra/`;
+- a container build, plus a start-up check that the image refuses to run without `--declared-synthetic`.
+
+After a merge to `main` with every check green, a deploy job pushes the ARM64 review image to ECR, tagged with the commit. It signs in to AWS through GitHub's OIDC with the short-lived role from `infra/ci`, and stays skipped until the repository variable `AWS_DEPLOY_ROLE_ARN` is set. It does not change the task definition: to run a new image, set `image_tag` in `infra/compute` and apply.
+
+`.github/workflows/live-eval.yml` is manual. After approval in the `live-eval` environment it runs the 40 golden cases on Bedrock (about $0.36) and fails unless the run completed, at least 38 cases pass the live rule, and the only false releases are the two known ones (`financial_reviewer/evals/check_live_gate.py`).
+
 ## Batch run from S3
 
 With `s3` storage and a provider selected, one command reviews the two synthetic files under `inbox/<batch>/` in the documents bucket, prints the content-free result and exits:
