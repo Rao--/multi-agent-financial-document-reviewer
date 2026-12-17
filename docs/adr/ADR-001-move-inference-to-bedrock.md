@@ -98,7 +98,7 @@ Consequences:
 | 1 | `InferenceProvider` interface. `OllamaProvider` and `BedrockProvider` (Converse API). Replace the cloud-fallback check with a fail-closed provider setting. Keep schema validation and retry limits in code. Update README and architecture.md to "supported" only after the code and tests are done. |
 | 2 | PrivateLink endpoint, IAM, invocation logging with KMS, Secrets Manager, CloudTrail, budget alarm. **Status (2026-12-15):** done: invocation logging with KMS, CloudTrail, budget alarm, and the budget cut-off. Not done: the PrivateLink endpoint (open item O-8). Secrets Manager is not needed yet because no secrets are in use. |
 | 3 | Re-run the offline tests. Re-run the OWASP LLM Top 10 suite on Bedrock and record the new baseline. Compare decision agreement, escalation rate, latency and cost with the Ollama baseline. Choose the Haiku version. **Status (2026-12-15):** done, with the evidence in section 11. Haiku 4.5 is the only model on the allowlist. |
-| 4 | Move the app into AWS, in this order (decided 2026-12-15). Each step is a prerequisite for the next. (a) Documents and audit records to S3, with KMS encryption, public access blocked and versioning on (**done 2026-12-16**, section 12). (b) An IAM role for the app with only the permissions it needs, replacing long-lived keys. (c) ECS Fargate, run on demand as a batch task, so it costs nothing while idle. (d) CI release gate: offline tests and the golden evaluation before any deploy. (e) CloudWatch metrics and alarms for run status, errors and cost. (f) Last: VPC endpoints. An S3 gateway endpoint, and a PrivateLink interface endpoint for `bedrock-runtime` with the `aws:SourceVpce` condition (O-8). A Fargate task in a private subnet needs these endpoints or a NAT gateway, and NAT would exceed the lean budget. Check prices on the AWS pricing page before steps (c) and (f). |
+| 4 | Move the app into AWS, in this order (decided 2026-12-15). Each step is a prerequisite for the next. (a) Documents and audit records to S3, with KMS encryption, public access blocked and versioning on (**done 2026-12-16**, section 12). (b) An IAM role for the app with only the permissions it needs, replacing long-lived keys (**done 2026-12-16**, `infra/app-iam/`, applied with an administrator login). (c) ECS Fargate, run on demand as a batch task, so it costs nothing while idle (**done 2026-12-16**, `infra/compute/`, section 12). (d) CI release gate: offline tests and the golden evaluation before any deploy. (e) CloudWatch metrics and alarms for run status, errors and cost. (f) Last: VPC endpoints. An S3 gateway endpoint, and a PrivateLink interface endpoint for `bedrock-runtime` with the `aws:SourceVpce` condition (O-8). A Fargate task in a private subnet needs these endpoints or a NAT gateway, and NAT would exceed the lean budget. Check prices on the AWS pricing page before steps (c) and (f). |
 
 ## 7. Validation (how we know the decision works)
 
@@ -191,6 +191,14 @@ Live test on 2026-12-16 (one synthetic review, local Ollama, run `run_f1f2a4a264
 - A write without `If-None-Match` was refused (403). A conditional write over the existing key was refused (412). The audit bucket still held one version and no delete markers.
 - Not checked: the retention date on the object itself, which needs `s3:GetObjectRetention`. The bucket default was governance mode, 60 days, at the time of the test, so this run's audit file keeps that lock.
 - Not tested: the delete-marker rule, because the app user has no delete permission.
+
+Fargate run on 2026-12-16 (one synthetic batch, Bedrock Haiku 4.5, run `run_18f013a358fd43d394d2d8ea909fe22a`):
+
+- `python -m financial_reviewer.run_review` ran as an ECS task under the task role. Input came from `inbox/b-live-1/` in the documents bucket. The task exited 0.
+- The review was released. Two documents and one audit file of 25 records reached S3, and the downloaded chain verified.
+- The decision record names the Bedrock model, `us.anthropic.claude-haiku-4-5-20251001-v1:0`. Task logs held one content-free result line.
+- The task runs in a public subnet with no inbound access and outbound HTTPS only, until the VPC endpoints of step (f).
+- `ai-dev-user` keeps its permissions through the `fdr-deploy` group, which leaves room under the policy limit for the budget cut-off.
 
 ## 13. References
 
