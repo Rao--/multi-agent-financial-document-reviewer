@@ -175,6 +175,16 @@ passes all six deterministic evaluators. See the [Week 4 evaluation report](docs
 for the exact metrics, evidence links, privacy contract, and manual promotion
 criteria.
 
+## Batch run from S3
+
+With `s3` storage and a provider selected, one command reviews the two synthetic files under `inbox/<batch>/` in the documents bucket, prints the content-free result and exits:
+
+```sh
+python -m financial_reviewer.run_review --batch <name> --declared-synthetic
+```
+
+Exit code 0 means the review completed and was stored (released or human review), 1 means the batch was not acceptable, 2 means bad arguments or configuration, and 3 means the run could not be stored.
+
 ## Local run
 
 Ollama does not need to be running for the current extraction workflow because all three approved templates are deterministic. Local-model settings are still validated at startup so a future selective model route cannot quietly introduce a cloud endpoint or fallback.
