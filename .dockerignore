@@ -1,0 +1,7 @@
+# Send only what the image needs, so local data, state and secrets never enter it.
+*
+!pyproject.toml
+!uv.lock
+!financial_reviewer
+**/__pycache__
+**/*.pyc
