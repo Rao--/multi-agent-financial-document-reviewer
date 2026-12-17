@@ -80,7 +80,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        stack: [app-iam, audit, budgets, compute, logging, monitoring, storage]
+        stack: [app-iam, audit, budgets, ci, compute, logging, monitoring, storage]
 
     # No AWS access: format and validate only.
     steps:
