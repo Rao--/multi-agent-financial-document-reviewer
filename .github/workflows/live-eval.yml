@@ -77,6 +77,20 @@ jobs:
             echo '```json' >> "$GITHUB_STEP_SUMMARY"
             jq '{run_status, case_count, totals}' "$result" >> "$GITHUB_STEP_SUMMARY"
             echo '```' >> "$GITHUB_STEP_SUMMARY"
+            # Closed codes only (no document text), so a failed gate names its cause.
+            echo "#### Cases that do not pass the live rule" >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+            jq -r '.cases[] | select(.live_quality_pass != true)
+              | [.case_id, (.attempt_status // "-"), (.status // "-"),
+                 (.final_reason_code // "-"), (.failure_code // "-"),
+                 (.failure_detail // "-"), ("expected_release=" + ((.expected_release_allowed // "-") | tostring))]
+              | join("  ")' "$result" >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+            echo "#### Outcomes by reason code" >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+            jq -r '[.cases[] | (.status // "-") + "  " + (.final_reason_code // .failure_code // "-")]
+              | group_by(.) | map("\(length)  \(.[0])") | .[]' "$result" >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
           else
             echo "No valid result was produced." >> "$GITHUB_STEP_SUMMARY"
           fi
