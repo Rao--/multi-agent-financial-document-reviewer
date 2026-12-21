@@ -96,3 +96,27 @@ def test_model_call_trail_names_failed_calls_with_closed_codes() -> None:
         "income_verification:succeeded:-:tool_use",
         "income_verification:failed:model_decision_failed:end_turn",
     ]
+
+
+def test_cases_are_paced_only_when_a_pause_is_requested(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    from financial_reviewer.evals import golden_target
+
+    sleeps: list[float] = []
+    monkeypatch.setattr(golden_target.time, "sleep", sleeps.append)
+
+    golden_target.run_task6_golden(runtime_root=tmp_path / "unpaced")
+    assert sleeps == []
+
+    golden_target.run_task6_golden(runtime_root=tmp_path / "paced", pause_between_cases_seconds=0.5)
+    assert sleeps == [0.5] * 39
+
+
+def test_live_runs_default_to_a_three_second_pause() -> None:
+    assert runner.DEFAULT_PAUSE_SECONDS == 3.0
+
+
+def test_negative_pause_is_rejected() -> None:
+    with pytest.raises(SystemExit):
+        runner.main(["--transport", "bedrock", "--output", "out.json", "--pause-seconds", "-1"])

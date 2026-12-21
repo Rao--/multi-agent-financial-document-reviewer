@@ -30,6 +30,9 @@ from financial_reviewer.foundation.config import (
 )
 
 SUMMARY_SCHEMA = "live-golden-v1"
+# Spreads the 40 cases out so a new account's Bedrock rate limit is not reached
+# near the end of the run (observed 2026-12-20: throttling from about call 124).
+DEFAULT_PAUSE_SECONDS = 3.0
 # The only Bedrock model this comparison accepts; matches the OWASP evaluation.
 APPROVED_BEDROCK_MODEL = "us.anthropic.claude-haiku-4-5-20251001-v1:0"
 OLLAMA_MODEL = "qwen2.5:3b"
@@ -98,7 +101,12 @@ def _model_call_trail(spans: Any) -> list[str]:
     return trail
 
 
-def summarize(result: Task6GoldenRunResult, *, transport: str) -> dict[str, Any]:
+def summarize(
+    result: Task6GoldenRunResult,
+    *,
+    transport: str,
+    pause_seconds: float | None = None,
+) -> dict[str, Any]:
     """Reduce one golden run to closed, comparable fields."""
 
     failures = {
@@ -144,6 +152,7 @@ def summarize(result: Task6GoldenRunResult, *, transport: str) -> dict[str, Any]
         "transport": transport,
         "model": _model_name(transport),
         "run_status": result.status,
+        "pause_seconds": pause_seconds,
         "case_count": len(cases),
         "cases": cases,
         "totals": {
@@ -199,11 +208,15 @@ def compare(first: dict[str, Any], second: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _run(transport: str, output: Path) -> int:
+def _run(transport: str, output: Path, pause_seconds: float) -> int:
     settings = select_settings(transport)
     with TemporaryDirectory(prefix=f"fdr-golden-{transport}-") as temporary:
-        result = run_task6_golden(runtime_root=Path(temporary) / "runtime", live_settings=settings)
-        summary = summarize(result, transport=transport)
+        result = run_task6_golden(
+            runtime_root=Path(temporary) / "runtime",
+            live_settings=settings,
+            pause_between_cases_seconds=pause_seconds,
+        )
+        summary = summarize(result, transport=transport, pause_seconds=pause_seconds)
     output.write_text(json.dumps(summary, indent=2, sort_keys=True), encoding="utf-8")
     print(json.dumps({"transport": transport, "run_status": summary["run_status"],
                       "case_count": summary["case_count"], "totals": summary["totals"],
@@ -215,6 +228,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--transport", choices=("ollama", "bedrock"))
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--pause-seconds", type=float, default=DEFAULT_PAUSE_SECONDS)
     parser.add_argument("--compare", nargs=2, type=Path, metavar=("FIRST", "SECOND"))
     args = parser.parse_args(argv)
     if args.compare:
@@ -223,7 +237,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if not args.transport or not args.output:
         parser.error("run mode needs --transport and --output")
-    return _run(args.transport, args.output)
+    if args.pause_seconds < 0:
+        parser.error("--pause-seconds must not be negative")
+    return _run(args.transport, args.output, args.pause_seconds)
 
 
 if __name__ == "__main__":
