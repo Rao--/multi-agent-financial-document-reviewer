@@ -34,6 +34,14 @@ SUMMARY_SCHEMA = "live-golden-v1"
 APPROVED_BEDROCK_MODEL = "us.anthropic.claude-haiku-4-5-20251001-v1:0"
 OLLAMA_MODEL = "qwen2.5:3b"
 _OUTCOME_KEYS = ("status", "release_allowed", "final_reason_code", "failure_code")
+# Closed operational codes and counts that explain a failed run; not used by compare().
+_DIAGNOSTIC_KEYS = (
+    "verification_failure_code",
+    "handoff_failure_code",
+    "critic_failure_code",
+    "tool_call_count",
+    "invalid_decision_count",
+)
 _CHECK_FIELDS = (
     "outcome_contract_match",
     "policy_route_match",
@@ -71,6 +79,25 @@ def _token_total(spans: Any, field: str) -> int:
     return total
 
 
+def _model_call_trail(spans: Any) -> list[str]:
+    """One closed code per model call: ``stage:outcome:reason:stop_reason``.
+
+    Reads only the sanitized span fields (stage, outcome, first cause code and the
+    model stop reason), so a failed call is named without any prompt or output.
+    """
+
+    trail: list[str] = []
+    for span in sorted(spans, key=lambda item: (item.started_at, item.span_id)):
+        stage = span.stage.value
+        if not stage.endswith(".model_call"):
+            continue
+        agent = stage.split(".agent.")[-1].split(".")[0] if ".agent." in stage else stage
+        reason = span.causes[0].reason_code if span.causes else "-"
+        stop = span.details.stop_reason if span.details is not None else None
+        trail.append(f"{agent}:{span.outcome.value}:{reason}:{stop or '-'}")
+    return trail
+
+
 def summarize(result: Task6GoldenRunResult, *, transport: str) -> dict[str, Any]:
     """Reduce one golden run to closed, comparable fields."""
 
@@ -86,6 +113,8 @@ def summarize(result: Task6GoldenRunResult, *, transport: str) -> dict[str, Any]
             "case_id": run.case_id,
             "attempt_status": "evaluated",
             **{key: outcome.get(key) for key in _OUTCOME_KEYS},
+            **{key: outcome.get(key) for key in _DIAGNOSTIC_KEYS},
+            "model_calls": _model_call_trail(run.spans),
             "expected_release_allowed": run.evaluation.expected_release_allowed,
             "quality_pass": run.evaluation.quality_pass,
             # Live pass rule: decision check, plus recovery labels not exercised live.

@@ -83,7 +83,11 @@ jobs:
             jq -r '.cases[] | select(.live_quality_pass != true)
               | [.case_id, (.attempt_status // "-"), (.status // "-"),
                  (.final_reason_code // "-"), (.failure_code // "-"),
-                 (.failure_detail // "-"), ("expected_release=" + ((.expected_release_allowed // "-") | tostring))]
+                 (.failure_detail // "-"), (.verification_failure_code // "-"),
+                 ("tools=" + ((.tool_call_count // 0) | tostring)),
+                 ("invalid=" + ((.invalid_decision_count // 0) | tostring)),
+                 ("calls=" + ((.model_calls // []) | join(","))),
+                 ("expected_release=" + ((.expected_release_allowed // "-") | tostring))]
               | join("  ")' "$result" >> "$GITHUB_STEP_SUMMARY"
             echo '```' >> "$GITHUB_STEP_SUMMARY"
             echo "#### Outcomes by reason code" >> "$GITHUB_STEP_SUMMARY"

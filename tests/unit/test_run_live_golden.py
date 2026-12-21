@@ -69,3 +69,30 @@ def test_compare_rejects_wrong_schema() -> None:
     bedrock = dict(_summary("bedrock", [("FDR-E2E-HP-001", "released", True)]), schema="other")
     with pytest.raises(ValueError):
         runner.compare(ollama, bedrock)
+
+
+def test_model_call_trail_names_failed_calls_with_closed_codes() -> None:
+    from datetime import datetime, timedelta
+    from types import SimpleNamespace
+
+    start = datetime(2026, 1, 1)
+
+    def span(stage: str, outcome: str, offset: int, reason: str | None, stop: str | None):
+        return SimpleNamespace(
+            stage=SimpleNamespace(value=stage),
+            outcome=SimpleNamespace(value=outcome),
+            started_at=start + timedelta(seconds=offset),
+            span_id=f"{offset:016x}",
+            causes=(SimpleNamespace(reason_code=reason),) if reason else (),
+            details=SimpleNamespace(stop_reason=stop) if stop else None,
+        )
+
+    spans = [
+        span("financial.income_review.agent.income_verification.model_call", "failed", 2, "model_decision_failed", "end_turn"),
+        span("financial.income_review.agent.income_verification.model_call", "succeeded", 1, None, "tool_use"),
+        span("financial.income_review.workflow", "succeeded", 0, None, None),
+    ]
+    assert runner._model_call_trail(spans) == [
+        "income_verification:succeeded:-:tool_use",
+        "income_verification:failed:model_decision_failed:end_turn",
+    ]
