@@ -18,6 +18,7 @@ import hashlib
 import io
 import json
 import re
+import time
 from collections import Counter, defaultdict
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext
@@ -1207,11 +1208,14 @@ def run_task6_golden(
     *,
     runtime_root: Path,
     live_settings: LocalModelSettings | BedrockSettings | None = None,
+    pause_between_cases_seconds: float = 0.0,
 ) -> Task6GoldenRunResult:
     """Attempt, execute, and evaluate all 40 approved cases exactly once.
 
     Without ``live_settings`` the model decisions are scripted (the original
     deterministic run). With it, the selected transport makes every decision.
+    ``pause_between_cases_seconds`` spreads live calls out so a provider rate limit
+    is not reached late in the run; it is 0 for every scripted run.
     """
 
     if not isinstance(runtime_root, Path):
@@ -1238,6 +1242,8 @@ def run_task6_golden(
     case_runs: list[Task6GoldenCaseRun] = []
     attempts: list[Task6GoldenCaseAttempt] = []
     for index, local_case in enumerate(local_cases, start=1):
+        if index > 1 and pause_between_cases_seconds > 0:
+            time.sleep(pause_between_cases_seconds)
         try:
             case_run = _run_case(
                 local_case,

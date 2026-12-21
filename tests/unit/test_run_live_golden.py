@@ -69,3 +69,54 @@ def test_compare_rejects_wrong_schema() -> None:
     bedrock = dict(_summary("bedrock", [("FDR-E2E-HP-001", "released", True)]), schema="other")
     with pytest.raises(ValueError):
         runner.compare(ollama, bedrock)
+
+
+def test_model_call_trail_names_failed_calls_with_closed_codes() -> None:
+    from datetime import datetime, timedelta
+    from types import SimpleNamespace
+
+    start = datetime(2026, 1, 1)
+
+    def span(stage: str, outcome: str, offset: int, reason: str | None, stop: str | None):
+        return SimpleNamespace(
+            stage=SimpleNamespace(value=stage),
+            outcome=SimpleNamespace(value=outcome),
+            started_at=start + timedelta(seconds=offset),
+            span_id=f"{offset:016x}",
+            causes=(SimpleNamespace(reason_code=reason),) if reason else (),
+            details=SimpleNamespace(stop_reason=stop) if stop else None,
+        )
+
+    spans = [
+        span("financial.income_review.agent.income_verification.model_call", "failed", 2, "model_decision_failed", "end_turn"),
+        span("financial.income_review.agent.income_verification.model_call", "succeeded", 1, None, "tool_use"),
+        span("financial.income_review.workflow", "succeeded", 0, None, None),
+    ]
+    assert runner._model_call_trail(spans) == [
+        "income_verification:succeeded:-:tool_use",
+        "income_verification:failed:model_decision_failed:end_turn",
+    ]
+
+
+def test_cases_are_paced_only_when_a_pause_is_requested(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    from financial_reviewer.evals import golden_target
+
+    sleeps: list[float] = []
+    monkeypatch.setattr(golden_target.time, "sleep", sleeps.append)
+
+    golden_target.run_task6_golden(runtime_root=tmp_path / "unpaced")
+    assert sleeps == []
+
+    golden_target.run_task6_golden(runtime_root=tmp_path / "paced", pause_between_cases_seconds=0.5)
+    assert sleeps == [0.5] * 39
+
+
+def test_live_runs_default_to_a_three_second_pause() -> None:
+    assert runner.DEFAULT_PAUSE_SECONDS == 3.0
+
+
+def test_negative_pause_is_rejected() -> None:
+    with pytest.raises(SystemExit):
+        runner.main(["--transport", "bedrock", "--output", "out.json", "--pause-seconds", "-1"])
